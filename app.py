@@ -37,7 +37,11 @@ RECV_TIMEOUT = 6         # segundos esperando resposta antes de considerar a con
 PING_INTERVALO = 15
 PING_TIMEOUT = 5
 BACKOFF_MAX = 10
-MAPA_TECLAS = {"w": "w", "a": "a", "s": "s", "d": "d", "shift": "shiftleft"}
+TECLA_FRENTE, TECLA_CORRER = "w", "shiftleft"
+TECLA_ESQUERDA, TECLA_DIREITA = "a", "d"
+TECLA_PULAR = "space"
+DURACAO_PULO = 0.15   # segundos que o espaço fica pressionado por pulo
+DURACAO_VIRADA = 0.35 # segundos virando antes de voltar a checar
 
 pdi.PAUSE = 0
 
@@ -87,14 +91,37 @@ class Automacao:
             pdi.keyUp(t)
         self._seguradas.clear()
 
-    def _aplicar_teclas(self, teclas):
-        desejadas = {MAPA_TECLAS[t] for t in teclas if t in MAPA_TECLAS}
+    def _manter(self, desejadas):
+        """Segura só as teclas de 'desejadas', soltando o resto, sem piscar
+        a tecla que já estava segurada (mantém o correr contínuo)."""
         for t in list(self._seguradas - desejadas):
             pdi.keyUp(t)
             self._seguradas.discard(t)
         for t in desejadas - self._seguradas:
             pdi.keyDown(t)
             self._seguradas.add(t)
+
+    def _pular_sem_parar(self):
+        """Pulo rápido (toque de espaço) sem soltar W/Shift, pra não quebrar a corrida."""
+        def _toque():
+            pdi.keyDown(TECLA_PULAR)
+            time.sleep(DURACAO_PULO)
+            pdi.keyUp(TECLA_PULAR)
+        threading.Thread(target=_toque, daemon=True).start()
+
+    def _aplicar_acao(self, acao):
+        if acao == "frente":
+            self._manter({TECLA_FRENTE, TECLA_CORRER})
+        elif acao == "pular":
+            # continua correndo pra frente e dá um pulo por cima do obstáculo
+            self._manter({TECLA_FRENTE, TECLA_CORRER})
+            self._pular_sem_parar()
+        elif acao == "esquerda":
+            self._manter({TECLA_ESQUERDA})
+        elif acao == "direita":
+            self._manter({TECLA_DIREITA})
+        else:  # "parar" — só em último caso
+            self._manter(set())
 
     # ---------- thread de captura ----------
     def _loop_captura(self):
@@ -151,9 +178,9 @@ class Automacao:
                     ws.send_binary(frame)
                     resposta = json.loads(ws.recv())
                     if resposta.get("ok"):
-                        teclas = resposta.get("teclas", [])
-                        self._aplicar_teclas(teclas)
-                        self.on_status(f"{teclas} — {resposta.get('motivo', '')}", True)
+                        acao = resposta.get("acao", "frente")
+                        self._aplicar_acao(acao)
+                        self.on_status(f"{acao} — {resposta.get('motivo', '')}", True)
                     else:
                         self.on_status(f"erro do servidor: {resposta.get('erro')}", True)
                         self._soltar_tudo()
