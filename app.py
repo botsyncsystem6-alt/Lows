@@ -85,11 +85,12 @@ class Automacao:
                         self.on_status(f"erro na captura: {e}")
                         time.sleep(0.2)
                         continue
-                    verm = visao.vermelho()
+                    prop = visao.proprio()   # tira o seu personagem (cabelo ruivo) da conta
+                    verm, cx = visao.vermelho([prop] if prop else None)
                     # exige 2 quadros seguidos com vermelho (ignora piscadas de 1 quadro)
                     achou = verm >= core.FRACAO_VERMELHO
                     cont_verm = cont_verm + 1 if achou else 0
-                    fase = piloto.passo(mov, cont_verm >= 2)
+                    fase = piloto.passo(mov, (cx, verm) if cont_verm >= 2 else None)
                     if inicio - ultimo_status > 0.25:
                         ultimo_status = inicio
                         m = "-" if mov is None else f"{mov:.2f}"
@@ -207,7 +208,7 @@ class App(tk.Tk):
             X1, Y1, X2, Y2 = x1 * sw, y1 * sh, x2 * sw, y2 * sh
             cv.create_rectangle(X1, Y1, X2, Y2, outline=COR_CAIXA, width=2, tags="cx")
             cv.create_text(X1 + 2, max(10, Y1 - 8), anchor="w", fill=COR_CAIXA,
-                           text=f"JOGADOR {conf*100:.0f}%", font=("Segoe UI", 9, "bold"), tags="cx")
+                           text="JOGADOR", font=("Segoe UI", 9, "bold"), tags="cx")
 
     def draw(self):
         c = self.c
