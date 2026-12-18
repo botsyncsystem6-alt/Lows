@@ -1,4 +1,8 @@
 mss
-pillow
-websocket-client
+numpy
+opencv-python-headless
 pydirectinput
+onnxruntime-directml
+comtypes
+# captura pela GPU (instalar sem dependências, pra não puxar outro opencv):
+#   pip install dxcam --no-deps
