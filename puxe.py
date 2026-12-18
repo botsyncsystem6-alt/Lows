@@ -21,6 +21,8 @@ ZONA_MORTA_PX = 2           # erro menor que isso = já está cravado, não mexe
 PASSO_MAX_PX = 120          # maior movimento de mouse por correção
 ESPERA_APOS_MOVER = 0.02    # s: espera o quadro refletir o movimento antes de corrigir de novo
 IDADE_ALVO_MAX = 0.25       # s: alvo mais velho que isso some do overlay
+CONFIRMAR_QUADROS = 2       # só puxa depois de ver o MESMO alvo em N detecções seguidas (mata fantasma de 1 quadro)
+TOLERANCIA_ALVO = 0.6       # mesma pessoa = ponto de mira se mexeu menos que isso x altura da box
 OFFSET_X, OFFSET_Y = 0, 0   # se a sua mira não for no centro exato da tela, ajuste aqui (px)
 
 # só mexe a câmera com o cursor OCULTO (jogo em modo câmera) e o jogo em foco.
@@ -96,6 +98,8 @@ class Puxe:
         self._mover, self._liberado, self._agora = mover, liberado, agora
         self._t_mov = 0.0
         self._res = [0.0, 0.0]    # resto fracionário do movimento (não perde correção pequena)
+        self._ult = None          # (ax, ay, t) do último candidato, pra confirmar
+        self._hits = 0
 
     def definir_raio(self, v):
         self.raio = float(min(RAIO_MAX, max(RAIO_MIN, v)))
@@ -129,6 +133,17 @@ class Puxe:
         if alvo is None:
             self.alvo, self.tem_alvo = None, False
             self._res = [0.0, 0.0]
+            self._ult, self._hits = None, 0
+            return
+        # confirma: o mesmo alvo precisa aparecer em detecções seguidas antes de a câmera sair do lugar
+        if self._ult and t - self._ult[2] < 0.3 and \
+                math.hypot(alvo[4] - self._ult[0], alvo[5] - self._ult[1]) <= TOLERANCIA_ALVO * (alvo[3] - alvo[1]):
+            self._hits += 1
+        else:
+            self._hits = 1
+        self._ult = (alvo[4], alvo[5], t)
+        if self._hits < CONFIRMAR_QUADROS:
+            self.alvo, self.tem_alvo = None, False
             return
         self.alvo, self.t_alvo, self.tem_alvo = alvo, t, True
         if t - self._t_mov < ESPERA_APOS_MOVER or not self._liberado():

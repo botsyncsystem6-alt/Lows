@@ -6,8 +6,9 @@ corpo: acha jogador de qualquer roupa/cor e dá os 17 pontos do corpo pro esquel
 Roda via ONNX Runtime + DirectML (GPU NVIDIA, AMD ou Intel). Se isso não existir,
 tenta OpenCV com OpenCL, e só em último caso a CPU.
 
-A cor laranja do uniforme roda junto, a cada quadro, só como complemento (caixa) pra quem
-o modelo não pegou. Sem o modelo, o app avisa o motivo em vez de chutar.
+Só o MODELO decide o que é jogador (formato do corpo). Não há detecção por cor: placas,
+cartazes e roupas coloridas não viram caixa. Seu próprio personagem é filtrado pela posição
+na tela (câmera em 3ª pessoa). Sem o modelo, o app avisa o motivo em vez de chutar.
 
 O desenho do overlay (verde) é apagado do quadro antes da detecção, pra IA não
 "ver" o próprio esqueleto e prender um fantasma na tela.
@@ -81,10 +82,10 @@ def separar_proprio(blobs):
 # =====================================================================
 NOME_MODELO = "yolov8n-pose.onnx"
 TAM_ENTRADA = 640            # só vale se o modelo não informar o tamanho dele
-CONFIANCA_MIN = 0.50
+CONFIANCA_MIN = 0.55
 NMS_LIMIAR = 0.45
 KP_CONF_MIN = 0.35
-PONTOS_MIN = 6               # a pessoa precisa ter pelo menos 6 pontos do corpo visíveis (filtra falso positivo)
+PONTOS_MIN = 8               # a pessoa precisa ter pelo menos 8 pontos do corpo visíveis (filtra falso positivo)
 ALTURA_MIN_POSE = 0.04       # altura mínima da caixa (fração da tela)
 PROP_MIN_POSE = 0.55         # altura/largura mínima da caixa
 
@@ -144,23 +145,81 @@ def plausivel(det):
     bh, bw = y2 - y1, x2 - x1
     if bh < ALTURA_MIN_POSE or bw <= 0 or bh / bw < PROP_MIN_POSE:
         return False
-    if kps is not None and int((kps[:, 2] >= KP_CONF_MIN).sum()) < PONTOS_MIN:
-        return False
+    if kps is not None:
+        ok = kps[:, 2] >= KP_CONF_MIN
+        if int(ok.sum()) < PONTOS_MIN:
+            return False
+        if not ok[0:5].any() or not ok[5:7].any():      # precisa de cabeça E ombro
+            return False
+        # esqueleto "solto" (pontos muito fora da caixa) = detecção torta/fantasma
+        mx, my = 0.15 * bw + 0.01, 0.15 * bh + 0.01
+        px, py = kps[ok, 0], kps[ok, 1]
+        if (px < x1 - mx).any() or (px > x2 + mx).any() or (py < y1 - my).any() or (py > y2 + my).any():
+            return False
     return True
 
 
 def apagar_overlay(bgra, bgr_pequeno):
-    """Remove do quadro reduzido o desenho verde do nosso overlay (inpaint), pra IA não detectá-lo."""
+    """Remove do quadro reduzido o desenho verde do nosso overlay (inpaint), pra IA não detectá-lo.
+    Procura o verde só em 1 a cada 2 pixels (os traços do overlay têm 3 px, então aparecem): 4x mais leve."""
     r, g, b = COR_OVERLAY_RGB
     lo = (max(0, b - _TOL), max(0, g - _TOL), max(0, r - _TOL), 0)
     hi = (min(255, b + _TOL), min(255, g + _TOL), min(255, r + _TOL), 255)
-    m = cv2.inRange(bgra, lo, hi)
+    m = cv2.inRange(bgra[::2, ::2], lo, hi)
     if cv2.countNonZero(m) == 0:
         return bgr_pequeno
     h, w = bgr_pequeno.shape[:2]
-    m = cv2.resize(m, (w, h), interpolation=cv2.INTER_AREA)
-    m = cv2.dilate((m > 0).astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
-    return cv2.inpaint(bgr_pequeno, m, 2, cv2.INPAINT_TELEA)
+    m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
+    m = cv2.dilate(m, np.ones((5, 5), np.uint8))
+    return cv2.inpaint(bgr_pequeno, m, 2, cv2.INPAINT_NS)
+
+
+# =====================================================================
+#  Filtro do SEU personagem (câmera em 3ª pessoa: ele fica embaixo, no meio-esquerda)
+# =====================================================================
+PROPRIO_BASE_POSE = 0.80          # caixa que encosta embaixo da tela = é você
+PROPRIO_X_POSE = (0.08, 0.75)
+PROPRIO_ALTURA_MIN = 0.18
+PROPRIO_ZONA = (0.12, 0.62, 0.75, 1.0)   # centro de caixa aqui dentro = seu corpo/arma, nunca é alvo
+PROPRIO_MARGEM = (0.08, 0.10, 0.04)   # quanto aumentar a caixa do seu boneco: laterais, topo, base (braço/arma)
+PROPRIO_COBERTURA = 0.60          # detecção com 60%+ da área dentro do seu corpo = fantasma
+
+
+def filtrar_proprio(dets):
+    """Tira o seu personagem e qualquer 'fantasma' colado nele. dets = [(x1,y1,x2,y2,conf,kps)].
+    Inimigo logo atrás de você na linha da mira continua valendo (só cai o que está DENTRO do seu corpo)."""
+    donos = []
+    for d in dets:
+        cx = (d[0] + d[2]) / 2
+        if d[3] >= PROPRIO_BASE_POSE and PROPRIO_X_POSE[0] <= cx <= PROPRIO_X_POSE[1] \
+                and (d[3] - d[1]) >= PROPRIO_ALTURA_MIN:
+            donos.append(d)
+    zonas = []
+    ml, mt, mb = PROPRIO_MARGEM
+    for o in donos:
+        w, h = o[2] - o[0], o[3] - o[1]
+        zonas.append((o[0] - ml * w, o[1] - mt * h, o[2] + ml * w, o[3] + mb * h))
+    zx1, zy1, zx2, zy2 = PROPRIO_ZONA
+    saida = []
+    for d in dets:
+        if any(d is o for o in donos):
+            continue
+        cx, cy = (d[0] + d[2]) / 2, (d[1] + d[3]) / 2
+        if zx1 <= cx <= zx2 and zy1 <= cy <= zy2:
+            continue
+        area = max(1e-9, (d[2] - d[0]) * (d[3] - d[1]))
+        dentro = False
+        for z in zonas:
+            if z[0] <= cx <= z[2] and z[1] <= cy <= z[3]:
+                dentro = True
+                break
+            iw, ih = min(d[2], z[2]) - max(d[0], z[0]), min(d[3], z[3]) - max(d[1], z[1])
+            if iw > 0 and ih > 0 and iw * ih / area >= PROPRIO_COBERTURA:
+                dentro = True
+                break
+        if not dentro:
+            saida.append(d)
+    return saida
 
 
 class DetectorPose:
@@ -255,27 +314,7 @@ class DetectorPose:
         tela[py:py + nh, px:px + nw] = bgr
         blob = cv2.dnn.blobFromImage(tela, 1 / 255.0, (t, t), swapRB=True)
         pessoas = [d for d in interpretar_pose(self._inferir(blob), w, h, tam=t) if plausivel(d)]
-        # uniforme laranja: detecção por cor a cada quadro (tempo real). Quem já tem esqueleto não duplica.
-        todas = fundir_laranja(pessoas, blobs_laranja(pequeno))
-        _, outras = separar_proprio(todas)         # tira o seu personagem
-        return outras
-
-
-def fundir_laranja(pessoas, blobs, cobertura=0.35):
-    """Soma as manchas laranja que o modelo de pose não cobriu (viram caixa, conf. baixa até confirmar)."""
-    saida = list(pessoas)
-    for b in blobs:
-        area = max(1e-9, (b[2] - b[0]) * (b[3] - b[1]))
-        coberto = False
-        for p in pessoas:
-            iw = min(b[2], p[2]) - max(b[0], p[0])
-            ih = min(b[3], p[3]) - max(b[1], p[1])
-            if iw > 0 and ih > 0 and iw * ih / area >= cobertura:
-                coberto = True
-                break
-        if not coberto:
-            saida.append((b[0], b[1], b[2], b[3], 0.45, None))
-    return saida
+        return filtrar_proprio(pessoas)
 
 
 def criar_detector():

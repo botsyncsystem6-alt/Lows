@@ -31,10 +31,11 @@ pdi.FAILSAFE = False
 BG, PANEL, PURPLE, FG, KEY = "#0d0d0f", "#1a1a20", "#c800ff", "#e8e8e8", "#010101"
 KEY_OVERLAY = "#010102"
 COR_CAIXA = "#%02x%02x%02x" % jogadores.COR_OVERLAY_RGB   # verde (não confunde com o vermelho; o detector apaga essa cor do quadro)
-W, H, R = 420, 640, 18
+W, H, R = 420, 690, 18
 VK_F8 = 0x77
 VK_F9, VK_PGUP, VK_PGDN = 0x78, 0x21, 0x22   # F9 liga/desliga o puxe · PgUp/PgDn aumenta/diminui o círculo
 PASSO_TECLA_RAIO = 6
+DET_HZ_PADRAO = 30   # detecções por segundo (menos = placa de vídeo mais folgada)
 CONTAGEM = 3  # segundos pra você clicar no jogo antes de começar
 
 
@@ -116,6 +117,7 @@ class ServicoJogadores:
 
     def __init__(self, ao_detectar=None):
         self._parar = threading.Event()
+        self.hz = DET_HZ_PADRAO
         self.ao_detectar = ao_detectar   # chamado a cada detecção nova: (deteccoes, largura_px, altura_px)
         self.rastreador = jogadores.Rastreador()
         self.modo = "carregando..."
@@ -159,7 +161,7 @@ class ServicoJogadores:
                 time.sleep(0.2)
             gasto = time.monotonic() - inicio
             self.fps = 0.8 * self.fps + 0.2 * (1.0 / max(gasto, 1e-3))
-            time.sleep(max(0.0, 0.01 - gasto))
+            time.sleep(max(0.0, 1.0 / max(1.0, self.hz) - gasto))
         self.rastreador.atualizar([])
 
 
@@ -167,7 +169,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.overrideredirect(True)
-        self.geometry(f"{W}x{H}+300+200")
+        self.geometry(f"{W}x{H}+300+20")
         self.configure(bg=KEY)
         self.attributes("-transparentcolor", KEY)
         self.attributes("-topmost", True)
@@ -180,6 +182,7 @@ class App(tk.Tk):
         self.jog_ativo = False
         self.puxe = puxe.Puxe()
         self.puxe_ativo = False
+        self.det_hz = DET_HZ_PADRAO
         self.gpu_ov = None
         self.estilo = "esqueleto"   # ou "caixa"
         self._status = "Parado."
@@ -265,7 +268,7 @@ class App(tk.Tk):
 
     def _loop_overlay(self):
         self._desenhar_caixas()
-        self.after(16, self._loop_overlay)   # ~60 quadros por segundo
+        self.after(33, self._loop_overlay)   # ~30 quadros por segundo (a detecção também é ~30/s)
 
     def draw(self):
         c = self.c
@@ -297,6 +300,7 @@ class App(tk.Tk):
                                      self.puxe.raio, lambda v: self.puxe.definir_raio(float(v)))
         self.esc_forca = self._slider(sl, 1, "Força", puxe.FORCA_MIN, puxe.FORCA_MAX, 0.05,
                                       self.puxe.forca, lambda v: setattr(self.puxe, "forca", float(v)))
+        self.esc_hz = self._slider(sl, 2, "Detecção (/s)", 10, 60, 5, self.det_hz, self._mudar_hz)
         lbl(f, "F9 liga/desliga · PgUp/PgDn muda o círculo", 8, color="#6f6f7a").grid(
             row=6, column=0, sticky="w")
 
@@ -313,6 +317,11 @@ class App(tk.Tk):
         self.status.grid(row=9, column=0, sticky="nsew")
         self.status.configure(state="disabled")
         f.rowconfigure(9, weight=1)
+
+    def _mudar_hz(self, v):
+        self.det_hz = float(v)
+        if self.jog:
+            self.jog.hz = self.det_hz
 
     def _slider(self, parent, linha, titulo, de, ate, passo, inicial, comando):
         lbl(parent, titulo, 9, color="#9a9aa5").grid(row=linha, column=0, sticky="w")
@@ -350,6 +359,7 @@ class App(tk.Tk):
         precisa = self.jog_ativo or self.puxe_ativo
         if precisa and self.jog is None:
             self.jog = ServicoJogadores(self.puxe.processar)
+            self.jog.hz = self.det_hz
             self.jog.iniciar()
         elif not precisa and self.jog is not None:
             self.jog.parar()

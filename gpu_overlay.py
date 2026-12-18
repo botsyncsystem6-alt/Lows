@@ -15,10 +15,12 @@ desenha o círculo pelo tkinter (CPU) no lugar.
 import ctypes
 import math
 import threading
+import time
 
 import jogadores
 import puxe as _puxe
 
+FPS_MAX = 60            # teto do overlay (monitor de 144 Hz não precisa redesenhar 144x)
 SEGMENTOS = 128
 ESPESSURA = 3.0
 
@@ -86,8 +88,18 @@ class OverlayGPU:
             self.ok = True
 
             cor = [c / 255.0 for c in jogadores.COR_OVERLAY_RGB]
+            ultima_chave, ultimo_desenho = None, 0.0
             while not self._parar.is_set() and not glfw.window_should_close(janela):
+                t0 = time.monotonic()
                 glfw.poll_events()
+                # círculo parado e sem alvo novo = nada pra redesenhar: a GPU descansa
+                p = self.puxe
+                a = p.alvo_recente() if p.ativo else None
+                chave = (p.ativo, round(p.raio), None if a is None else tuple(int(v) // 3 for v in a))
+                if chave == ultima_chave and t0 - ultimo_desenho < 1.0:
+                    time.sleep(1.0 / FPS_MAX)
+                    continue
+                ultima_chave, ultimo_desenho = chave, t0
                 fw, fh = glfw.get_framebuffer_size(janela)
                 gl.glViewport(0, 0, fw, fh)
                 gl.glClearColor(0.0, 0.0, 0.0, 0.0)
@@ -100,11 +112,9 @@ class OverlayGPU:
                 gl.glColor4f(cor[0], cor[1], cor[2], 1.0)
                 gl.glLineWidth(ESPESSURA)
 
-                p = self.puxe
                 if p.ativo:
                     cx, cy = sw / 2.0 + _puxe.OFFSET_X, sh / 2.0 + _puxe.OFFSET_Y
                     self._circulo(gl, cx, cy, p.raio)
-                    a = p.alvo_recente()
                     if a is not None:
                         x1, y1, x2, y2, ax, ay = a
                         gl.glBegin(gl.GL_LINE_LOOP)
@@ -113,6 +123,9 @@ class OverlayGPU:
                         gl.glEnd()
                         self._circulo(gl, ax, ay, 8)
                 glfw.swap_buffers(janela)
+                resto = 1.0 / FPS_MAX - (time.monotonic() - t0)
+                if resto > 0:
+                    time.sleep(resto)
         except Exception as e:  # noqa: BLE001
             self.erro, self.ok = str(e), False
         finally:
