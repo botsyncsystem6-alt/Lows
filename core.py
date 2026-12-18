@@ -32,14 +32,24 @@ LIMIAR_MINIMO = 0.35
 QUADROS_PARADO = 4         # ~0,13 s seguidos parado = encostou -> vira
 GRACA_APOS_VIRAR = 0.35    # depois de virar, espera um pouco antes de julgar de novo
 
-# Só W, Shift e Espaço são teclas. Virar é MOUSE (nenhuma seta/tecla extra,
-# que em servidor RP costuma abrir emote/menu).
-VIRADA_MIN, VIRADA_MAX = 0.22, 0.45   # duração da virada (s)
-MOUSE_PX_POR_SEG = 1400               # velocidade do mouse na virada (ajuste a sensibilidade aqui)
+# Teclas: só W, Shift, Espaço e A/D (pra desviar). Nada de mouse (mexe na câmera)
+# nem setas (abrem emote/menu no servidor RP).
+VIRADA_MIN, VIRADA_MAX = 0.30, 0.50   # quanto tempo segura A ou D junto com o W
 JANELA_REPETIDA = 3.0                 # bateu de novo dentro disso = vira mais
 
 TECLA_FRENTE, TECLA_CORRER = "w", "shiftleft"
+TECLA_ESQ, TECLA_DIR = "a", "d"
 TECLA_PULAR = "space"
+
+# --- tecla E quando aparece vermelho ---
+TECLA_E = "e"
+INTERVALO_E = 0.20          # aperta E a cada 0,2 s enquanto tiver vermelho
+DURACAO_E = 0.05
+FRACAO_VERMELHO = 0.0015    # % da área analisada que precisa ser vermelha (0.0015 = 0,15%)
+# área da tela analisada (fração da largura/altura): evita HUD nos cantos/bordas
+ROI_VERMELHO = (0.10, 0.10, 0.80, 0.85)   # x1, y1, x2, y2
+# o que conta como "vermelho" (HSV do OpenCV: matiz 0-179)
+VERMELHO_MATIZ_MAX, VERMELHO_SAT_MIN, VERMELHO_VAL_MIN = 6, 170, 130
 
 USAR_GPU = True            # usa OpenCL (GPU) no redimensionamento quando existir
 
@@ -56,6 +66,7 @@ class Visao:
             except Exception:  # noqa: BLE001
                 self.gpu = False
         self._anterior = None
+        self.pequeno = None   # último frame reduzido em cor (BGRA), usado na detecção de vermelho
         # máscara: 1 na periferia, 0 no miolo (boneco)
         m = np.ones((ALTURA_PEQ, LARGURA_PEQ), dtype=bool)
         x1, x2 = int(LARGURA_PEQ * 0.30), int(LARGURA_PEQ * 0.70)
@@ -64,18 +75,32 @@ class Visao:
         self._mascara = m
 
     def reduzir(self, bgra):
-        """bgra: array (h, w, 4) uint8 -> cinza 72x128."""
+        """bgra: array (h, w, 4) uint8 -> cinza 72x128 (e guarda a versão colorida)."""
         if self.gpu:
             try:
-                u = cv2.UMat(bgra)
-                u = cv2.resize(u, (LARGURA_PEQ, ALTURA_PEQ), interpolation=cv2.INTER_AREA)
-                u = cv2.cvtColor(u, cv2.COLOR_BGRA2GRAY)
-                return cv2.GaussianBlur(u, (3, 3), 0).get()
+                u = cv2.resize(cv2.UMat(bgra), (LARGURA_PEQ, ALTURA_PEQ), interpolation=cv2.INTER_AREA)
+                self.pequeno = u.get()
+                g = cv2.cvtColor(u, cv2.COLOR_BGRA2GRAY)
+                return cv2.GaussianBlur(g, (3, 3), 0).get()
             except Exception:  # noqa: BLE001
                 self.gpu = False
         p = cv2.resize(bgra, (LARGURA_PEQ, ALTURA_PEQ), interpolation=cv2.INTER_AREA)
+        self.pequeno = p
         g = cv2.cvtColor(p, cv2.COLOR_BGRA2GRAY)
         return cv2.GaussianBlur(g, (3, 3), 0)
+
+    def vermelho(self):
+        """Fração (0-1) da área analisada que está vermelha no último frame."""
+        if self.pequeno is None:
+            return 0.0
+        x1, y1, x2, y2 = ROI_VERMELHO
+        h, w = self.pequeno.shape[:2]
+        roi = self.pequeno[int(h * y1):int(h * y2), int(w * x1):int(w * x2), :3]
+        hsv = cv2.cvtColor(np.ascontiguousarray(roi), cv2.COLOR_BGR2HSV)
+        hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        vermelho = ((hue <= VERMELHO_MATIZ_MAX) | (hue >= 179 - VERMELHO_MATIZ_MAX)) \
+            & (sat >= VERMELHO_SAT_MIN) & (val >= VERMELHO_VAL_MIN)
+        return float(vermelho.mean())
 
     def movimento(self, bgra):
         """Mudança média na periferia entre este frame e o anterior (0 = congelado)."""
@@ -94,8 +119,8 @@ class Visao:
 class Piloto:
     """Máquina de estados: corre sempre, pula a cada 3 s, desvia quando o cenário congela."""
 
-    def __init__(self, key_down, key_up, mouse_dx, agora=time.monotonic):
-        self._down, self._up, self._mouse, self._agora = key_down, key_up, mouse_dx, agora
+    def __init__(self, key_down, key_up, agora=time.monotonic):
+        self._down, self._up, self._agora = key_down, key_up, agora
         self.base = None  # movimento normal de corrida (aprendido)
         self._seguradas = set()
         self.reiniciar()
@@ -124,12 +149,14 @@ class Piloto:
         self.fim_manobra = 0.0
         self.ate_julgar = t + GRACA_APOS_VIRAR
         self.parado = 0
-        self.lado = random.choice((-1, 1))   # -1 esquerda, +1 direita
+        self.proximo_e = 0.0
+        self.fim_e = 0.0
+        self.lado = random.choice((TECLA_ESQ, TECLA_DIR))
         self.ultimas_batidas = []
         self.ultimo_passo = t
         self.fase = "correndo"
 
-    def passo(self, movimento):
+    def passo(self, movimento, vermelho=False):
         """Chamado a cada quadro. movimento = mudança média da tela (ou None no 1º quadro)."""
         t = self._agora()
 
@@ -147,17 +174,21 @@ class Piloto:
         if TECLA_PULAR in self._seguradas and t >= self.fim_pulo:
             self._soltar(TECLA_PULAR)
 
-        dt = min(t - self.ultimo_passo, 0.1)
-        self.ultimo_passo = t
+        # 2b) tecla E em toques repetidos enquanto tem vermelho na tela
+        if vermelho and t >= self.proximo_e:
+            self._segurar(TECLA_E)
+            self.fim_e = t + DURACAO_E
+            self.proximo_e = t + INTERVALO_E
+        if TECLA_E in self._seguradas and (t >= self.fim_e or not vermelho):
+            self._soltar(TECLA_E)
 
-        # 3) virada em andamento (só mouse; W/Shift continuam apertados)
+        # 3) virada em andamento (A ou D junto com W/Shift, que continuam apertados)
         if self.fase != "correndo":
             if t >= self.fim_manobra:
+                self._soltar(self.lado)
                 self.fase = "correndo"
                 self.parado = 0
                 self.ate_julgar = t + GRACA_APOS_VIRAR
-            else:
-                self._mouse(int(self.lado * MOUSE_PX_POR_SEG * dt))
             return self.fase
 
         # 4) detecção de parede (limiar adaptativo à velocidade normal da corrida)
@@ -177,13 +208,14 @@ class Piloto:
 
     def _iniciar_virada(self, t, nivel):
         # alterna o lado a cada batida; batida repetida = vira mais (até ~180° em canto)
-        self.lado = -self.lado
+        self.lado = TECLA_DIR if self.lado == TECLA_ESQ else TECLA_ESQ
         dur = random.uniform(VIRADA_MIN, VIRADA_MAX)
         if nivel == 2:
             dur = VIRADA_MAX * 1.6
         elif nivel >= 3:
             dur = VIRADA_MAX * 3.0
             self.ultimas_batidas.clear()
+        self._segurar(self.lado)
         self.fase = "virando"
         self.fim_manobra = t + dur
         self.parado = 0
