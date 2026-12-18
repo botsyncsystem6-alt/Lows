@@ -52,7 +52,8 @@ class Automacao:
 
     def _loop(self):
         visao = core.Visao()
-        piloto = core.Piloto(pdi.keyDown, pdi.keyUp)
+        piloto = core.Piloto(pdi.keyDown, pdi.keyUp,
+                             lambda dx: pdi.moveRel(dx, 0, relative=True) if dx else None)
         intervalo = 1.0 / core.LOOP_HZ
         modo = "GPU (OpenCL)" if visao.gpu else "CPU"
         ultimo_status = 0.0
@@ -82,7 +83,7 @@ class Automacao:
                         ultimo_status = inicio
                         m = "-" if mov is None else f"{mov:.2f}"
                         self.on_status(
-                            f"{fase.upper()}  |  movimento: {m}  (parado < {core.LIMIAR_PARADO})\n"
+                            f"{fase.upper()}  |  movimento: {m}  (parado < {(core.LIMIAR_MINIMO if piloto.base is None else max(core.LIMIAR_MINIMO, piloto.base*core.FRACAO_PARADO)):.2f})\n"
                             f"processando em {modo}")
                     resto = intervalo - (time.monotonic() - inicio)
                     if resto > 0:
