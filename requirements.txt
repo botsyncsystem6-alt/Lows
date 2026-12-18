@@ -4,5 +4,7 @@ opencv-python-headless
 pydirectinput
 onnxruntime-directml
 comtypes
+glfw
+PyOpenGL
 # captura pela GPU (instalar sem dependências, pra não puxar outro opencv):
 #   pip install dxcam --no-deps

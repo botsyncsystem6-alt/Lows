@@ -3,16 +3,52 @@ on:
   push:
   workflow_dispatch:
 jobs:
+  modelo:
+    # Gera o modelo de pose (esqueleto). Se falhar, o build FALHA (antes ele seguia sem
+    # o modelo e o app caía num modo de cor que desenhava caixas fantasma).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ultralytics onnx onnxruntime
+      - run: yolo export model=yolov8n-pose.pt format=onnx imgsz=640 opset=12
+      - run: dir yolov8n-pose.onnx
+      - name: Conferir que o modelo carrega
+        run: python -c "import onnxruntime as o; s=o.InferenceSession('yolov8n-pose.onnx', providers=['CPUExecutionProvider']); print('entrada', s.get_inputs()[0].shape, 'saida', s.get_outputs()[0].shape)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: modelo
+          path: yolov8n-pose.onnx
+
   build:
+    needs: modelo
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install mss numpy opencv-python-headless pydirectinput pyinstaller
-      - run: python -c "import cv2, numpy, mss, pydirectinput; print('deps ok', cv2.__version__)"
-      - run: pyinstaller --onefile --noconsole --name RPAuto --collect-all cv2 --hidden-import core app.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: modelo
+          path: .
+      - run: pip install mss numpy opencv-python-headless pydirectinput onnxruntime-directml comtypes glfw PyOpenGL pyinstaller
+      - name: Captura pela GPU (opcional, o app cai pro mss se não existir)
+        continue-on-error: true
+        run: pip install dxcam --no-deps
+      - run: python -c "import cv2, numpy, mss, pydirectinput, onnxruntime, glfw, OpenGL; print('deps ok', cv2.__version__, onnxruntime.get_available_providers())"
+      - name: Gerar EXE
+        run: |
+          if (-not (Test-Path yolov8n-pose.onnx)) { throw 'modelo de pose nao encontrado' }
+          $opts = @('--onefile','--noconsole','--name','RPAuto','--collect-all','cv2','--collect-all','onnxruntime',
+                    '--collect-all','glfw','--collect-all','OpenGL',
+                    '--hidden-import','core','--hidden-import','jogadores','--hidden-import','captura',
+                    '--hidden-import','puxe','--hidden-import','gpu_overlay',
+                    '--add-data','yolov8n-pose.onnx;.')
+          pip show dxcam *> $null
+          if ($LASTEXITCODE -eq 0) { $opts += @('--collect-all','dxcam','--collect-all','comtypes'); Write-Host 'dxcam: captura pela GPU embutida' } else { Write-Host 'sem dxcam: captura por mss' }
+          pyinstaller @opts app.py
       - uses: actions/upload-artifact@v4
         with:
           name: RPAuto-exe
