@@ -26,16 +26,19 @@ LARGURA_PEQ, ALTURA_PEQ = 128, 72
 INTERVALO_PULO = 3.0       # pula a cada 3 s
 DURACAO_PULO = 0.12        # tempo do espaço pressionado
 
-LIMIAR_PARADO = 1.2        # mudança média (0-255) abaixo disso = cenário parado
-QUADROS_PARADO = 6         # ~0,2 s seguidos parado = bateu/encostou
-GRACA_APOS_VIRAR = 0.45    # depois de virar, espera um pouco antes de julgar de novo
+LIMIAR_PARADO = 1.0        # limiar inicial (antes de aprender a velocidade normal da corrida)
+FRACAO_PARADO = 0.30       # parado = movimento < 30% do movimento normal de corrida
+LIMIAR_MINIMO = 0.35
+QUADROS_PARADO = 4         # ~0,13 s seguidos parado = encostou -> vira
+GRACA_APOS_VIRAR = 0.35    # depois de virar, espera um pouco antes de julgar de novo
 
-VIRADA_MIN, VIRADA_MAX = 0.30, 0.90   # tempo segurando a seta de virar
-JANELA_REPETIDA = 3.0                  # bateu de novo dentro disso = escalar a manobra
-DURACAO_RE = 0.35                      # andar de ré quando está preso em canto
+# Só W, Shift e Espaço são teclas. Virar é MOUSE (nenhuma seta/tecla extra,
+# que em servidor RP costuma abrir emote/menu).
+VIRADA_MIN, VIRADA_MAX = 0.22, 0.45   # duração da virada (s)
+MOUSE_PX_POR_SEG = 1400               # velocidade do mouse na virada (ajuste a sensibilidade aqui)
+JANELA_REPETIDA = 3.0                 # bateu de novo dentro disso = vira mais
 
-TECLA_FRENTE, TECLA_CORRER, TECLA_RE = "w", "shiftleft", "s"
-TECLA_VIRAR_ESQ, TECLA_VIRAR_DIR = "left", "right"   # setas giram a câmera/personagem
+TECLA_FRENTE, TECLA_CORRER = "w", "shiftleft"
 TECLA_PULAR = "space"
 
 USAR_GPU = True            # usa OpenCL (GPU) no redimensionamento quando existir
@@ -91,8 +94,9 @@ class Visao:
 class Piloto:
     """Máquina de estados: corre sempre, pula a cada 3 s, desvia quando o cenário congela."""
 
-    def __init__(self, key_down, key_up, agora=time.monotonic):
-        self._down, self._up, self._agora = key_down, key_up, agora
+    def __init__(self, key_down, key_up, mouse_dx, agora=time.monotonic):
+        self._down, self._up, self._mouse, self._agora = key_down, key_up, mouse_dx, agora
+        self.base = None  # movimento normal de corrida (aprendido)
         self._seguradas = set()
         self.reiniciar()
 
@@ -120,9 +124,9 @@ class Piloto:
         self.fim_manobra = 0.0
         self.ate_julgar = t + GRACA_APOS_VIRAR
         self.parado = 0
-        self.lado = random.choice((TECLA_VIRAR_ESQ, TECLA_VIRAR_DIR))
-        self.tecla_manobra = None
+        self.lado = random.choice((-1, 1))   # -1 esquerda, +1 direita
         self.ultimas_batidas = []
+        self.ultimo_passo = t
         self.fase = "correndo"
 
     def passo(self, movimento):
@@ -143,44 +147,43 @@ class Piloto:
         if TECLA_PULAR in self._seguradas and t >= self.fim_pulo:
             self._soltar(TECLA_PULAR)
 
-        # 3) manobra em andamento
+        dt = min(t - self.ultimo_passo, 0.1)
+        self.ultimo_passo = t
+
+        # 3) virada em andamento (só mouse; W/Shift continuam apertados)
         if self.fase != "correndo":
             if t >= self.fim_manobra:
-                if self.fase == "re":
-                    self._soltar(TECLA_RE)
-                    self._segurar(TECLA_FRENTE)
-                    self._iniciar_virada(t, forte=True)
-                    return self.fase
-                self._soltar(self.tecla_manobra)
                 self.fase = "correndo"
                 self.parado = 0
                 self.ate_julgar = t + GRACA_APOS_VIRAR
+            else:
+                self._mouse(int(self.lado * MOUSE_PX_POR_SEG * dt))
             return self.fase
 
-        # 4) detecção de parede
+        # 4) detecção de parede (limiar adaptativo à velocidade normal da corrida)
         if movimento is None or t < self.ate_julgar:
             return self.fase
-        self.parado = self.parado + 1 if movimento < LIMIAR_PARADO else 0
+        limiar = LIMIAR_PARADO if self.base is None else max(LIMIAR_MINIMO, self.base * FRACAO_PARADO)
+        if movimento >= limiar:
+            self.base = movimento if self.base is None else 0.95 * self.base + 0.05 * movimento
+            self.parado = 0
+            return self.fase
+        self.parado += 1
         if self.parado >= QUADROS_PARADO:
             self.ultimas_batidas = [x for x in self.ultimas_batidas if t - x < JANELA_REPETIDA]
             self.ultimas_batidas.append(t)
-            n = len(self.ultimas_batidas)
-            if n >= 3:  # preso em canto: dá ré e vira forte
-                self._soltar(TECLA_FRENTE)
-                self._segurar(TECLA_RE)
-                self.fase = "re"
-                self.fim_manobra = t + DURACAO_RE
-                self.ultimas_batidas.clear()
-            else:
-                self._iniciar_virada(t, forte=n == 2)
+            self._iniciar_virada(t, nivel=len(self.ultimas_batidas))
         return self.fase
 
-    def _iniciar_virada(self, t, forte):
-        # alterna o lado a cada batida; se bateu de novo, vira mais tempo
-        self.lado = TECLA_VIRAR_DIR if self.lado == TECLA_VIRAR_ESQ else TECLA_VIRAR_ESQ
-        dur = random.uniform(VIRADA_MIN, VIRADA_MAX) if not forte else VIRADA_MAX * 1.6
-        self.tecla_manobra = self.lado
-        self._segurar(self.lado)
+    def _iniciar_virada(self, t, nivel):
+        # alterna o lado a cada batida; batida repetida = vira mais (até ~180° em canto)
+        self.lado = -self.lado
+        dur = random.uniform(VIRADA_MIN, VIRADA_MAX)
+        if nivel == 2:
+            dur = VIRADA_MAX * 1.6
+        elif nivel >= 3:
+            dur = VIRADA_MAX * 3.0
+            self.ultimas_batidas.clear()
         self.fase = "virando"
         self.fim_manobra = t + dur
         self.parado = 0
