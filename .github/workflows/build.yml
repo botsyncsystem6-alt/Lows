@@ -10,8 +10,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pyinstaller
-      - run: pyinstaller --onefile --noconsole --name RPAuto app.py
+      - run: pip install mss numpy opencv-python-headless pydirectinput pyinstaller
+      - run: python -c "import cv2, numpy, mss, pydirectinput; print('deps ok', cv2.__version__)"
+      - run: pyinstaller --onefile --noconsole --name RPAuto --collect-all cv2 --hidden-import core app.py
       - uses: actions/upload-artifact@v4
         with:
           name: RPAuto-exe
