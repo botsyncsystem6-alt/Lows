@@ -6,14 +6,15 @@ movimento da tela localmente (veja core.py). Tudo roda na sua máquina.
 
 Atalho: F8 liga/desliga (funciona mesmo com o jogo em foco).
 """
+import contextlib
 import ctypes
 import threading
 import time
 import tkinter as tk
 
 import pydirectinput as pdi
-from mss import mss
 
+import captura
 import core
 import jogadores
 
@@ -26,7 +27,8 @@ pdi.PAUSE = 0
 pdi.FAILSAFE = False
 
 BG, PANEL, PURPLE, FG, KEY = "#0d0d0f", "#1a1a20", "#c800ff", "#e8e8e8", "#010101"
-KEY_OVERLAY, COR_CAIXA = "#010102", "#00ff55"   # verde (não confunde com a detecção de vermelho)
+KEY_OVERLAY = "#010102"
+COR_CAIXA = "#%02x%02x%02x" % jogadores.COR_OVERLAY_RGB   # verde (não confunde com o vermelho; o detector apaga essa cor do quadro)
 W, H, R = 420, 470, 18
 VK_F8 = 0x77
 CONTAGEM = 3  # segundos pra você clicar no jogo antes de começar
@@ -72,14 +74,11 @@ class Automacao:
                 self.on_status(f"Clique no jogo... começando em {i}s")
                 time.sleep(1)
             piloto.reiniciar()
-            with mss() as sct:
-                monitor = sct.monitors[1]
+            with contextlib.nullcontext():
                 while not self._parar.is_set():
                     inicio = time.monotonic()
                     try:
-                        shot = sct.grab(monitor)
-                        bgra = core.np.frombuffer(shot.bgra, dtype=core.np.uint8).reshape(
-                            shot.height, shot.width, 4)
+                        bgra = captura.capturar()
                         mov = visao.movimento(bgra)
                     except Exception as e:  # noqa: BLE001
                         self.on_status(f"erro na captura: {e}")
@@ -98,7 +97,7 @@ class Automacao:
                             f"{fase.upper()}  |  movimento: {m}  (parado < {(core.LIMIAR_MINIMO if piloto.base is None else max(core.LIMIAR_MINIMO, piloto.base*core.FRACAO_PARADO)):.2f})\n"
                             f"vermelho: {verm*100:.2f}% (E quando >= {core.FRACAO_VERMELHO*100:.2f}%)"
                             f"{'  -> APERTANDO E' if cont_verm >= 2 else ''}\n"
-                            f"processando em {modo}")
+                            f"processando em {modo} · captura {captura.nome()}")
                     resto = intervalo - (time.monotonic() - inicio)
                     if resto > 0:
                         time.sleep(resto)
@@ -107,7 +106,7 @@ class Automacao:
 
 
 class ServicoJogadores:
-    """Função separada: captura a tela e detecta jogadores o mais rápido que der.
+    """Função separada: captura a tela (GPU) e detecta jogadores o mais rápido que der.
     O desenho é feito pela interface a ~60 quadros/s com suavização e previsão de
     movimento (Rastreador), então não pisca nem "corta" entre uma detecção e outra."""
 
@@ -115,6 +114,7 @@ class ServicoJogadores:
         self._parar = threading.Event()
         self.rastreador = jogadores.Rastreador()
         self.modo = "carregando..."
+        self.erro = None          # motivo de não estar funcionando (mostrado na tela)
         self.fps = 0.0
 
     def iniciar(self):
@@ -131,23 +131,22 @@ class ServicoJogadores:
         try:
             det = jogadores.criar_detector()
         except Exception as e:  # noqa: BLE001
-            self.modo = f"erro: {e}"
+            self.erro = str(e)
+            self.modo = "SEM MODELO"
             return
         self.modo = det.modo
-        with mss() as sct:
-            monitor = sct.monitors[1]
-            while not self._parar.is_set():
-                inicio = time.monotonic()
-                try:
-                    shot = sct.grab(monitor)
-                    bgra = core.np.frombuffer(shot.bgra, dtype=core.np.uint8).reshape(
-                        shot.height, shot.width, 4)
-                    self.rastreador.atualizar(det.detectar(bgra))
-                except Exception:  # noqa: BLE001
-                    self.rastreador.atualizar([])
-                gasto = time.monotonic() - inicio
-                self.fps = 0.8 * self.fps + 0.2 * (1.0 / max(gasto, 1e-3))
-                time.sleep(max(0.0, 0.025 - gasto))   # sem pausa extra: roda o mais rápido possível
+        while not self._parar.is_set():
+            inicio = time.monotonic()
+            try:
+                self.rastreador.atualizar(det.detectar(captura.capturar()))
+                self.erro = None
+            except Exception as e:  # noqa: BLE001
+                self.erro = f"falha na detecção: {e}"
+                self.rastreador.atualizar([])
+                time.sleep(0.2)
+            gasto = time.monotonic() - inicio
+            self.fps = 0.8 * self.fps + 0.2 * (1.0 / max(gasto, 1e-3))
+            time.sleep(max(0.0, 0.01 - gasto))
         self.rastreador.atualizar([])
 
 
@@ -328,8 +327,12 @@ class App(tk.Tk):
             self.alternar()
         self._f8_antes = f8
         if self.jog_ativo and self.jog:
-            self.lbl_estado_j.configure(
-                text=f"ATIVADA — {len(self.jog.pessoas())} jogador(es) · {self.jog.fps:.0f} det/s · {self.jog.modo}")
+            if self.jog.erro:
+                self.lbl_estado_j.configure(text=f"ERRO — {self.jog.erro[:90]}", fg="#ff5c5c")
+            else:
+                self.lbl_estado_j.configure(
+                    text=f"ATIVADA — {len(self.jog.pessoas())} jogador(es) · {self.jog.fps:.0f} det/s · {self.jog.modo}",
+                    fg=PURPLE)
         self.after(70, self.tick)
 
     def alternar(self):
