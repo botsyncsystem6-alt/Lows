@@ -27,7 +27,7 @@ from websocket import (
 )
 
 BG, PANEL, PURPLE, FG, KEY = "#0d0d0f", "#1a1a20", "#c800ff", "#e8e8e8", "#010101"
-W, H, R = 460, 460
+W, H, R = 460, 460, 18
 
 SERVIDOR_PADRAO = "wss://testerpgame.squareweb.app"
 CAPTURA_FPS_MAX = 15     # teto de capturas por segundo (a tela não precisa de mais que isso)
