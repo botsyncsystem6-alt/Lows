@@ -15,12 +15,19 @@ import pydirectinput as pdi
 from mss import mss
 
 import core
+import jogadores
+
+try:  # coordenadas reais da tela (overlay alinhado com a captura)
+    ctypes.windll.user32.SetProcessDPIAware()
+except Exception:  # noqa: BLE001
+    pass
 
 pdi.PAUSE = 0
 pdi.FAILSAFE = False
 
 BG, PANEL, PURPLE, FG, KEY = "#0d0d0f", "#1a1a20", "#c800ff", "#e8e8e8", "#010101"
-W, H, R = 420, 330, 18
+KEY_OVERLAY, COR_CAIXA = "#010102", "#00ff55"   # verde (não confunde com a detecção de vermelho)
+W, H, R = 420, 440, 18
 VK_F8 = 0x77
 CONTAGEM = 3  # segundos pra você clicar no jogo antes de começar
 
@@ -52,11 +59,11 @@ class Automacao:
 
     def _loop(self):
         visao = core.Visao()
-        piloto = core.Piloto(pdi.keyDown, pdi.keyUp,
-                             lambda dx: pdi.moveRel(dx, 0, relative=True) if dx else None)
+        piloto = core.Piloto(pdi.keyDown, pdi.keyUp)
         intervalo = 1.0 / core.LOOP_HZ
         modo = "GPU (OpenCL)" if visao.gpu else "CPU"
         ultimo_status = 0.0
+        cont_verm = 0
         try:
             # contagem pra dar tempo de focar a janela do jogo
             for i in range(CONTAGEM, 0, -1):
@@ -78,18 +85,61 @@ class Automacao:
                         self.on_status(f"erro na captura: {e}")
                         time.sleep(0.2)
                         continue
-                    fase = piloto.passo(mov)
+                    verm = visao.vermelho()
+                    # exige 2 quadros seguidos com vermelho (ignora piscadas de 1 quadro)
+                    achou = verm >= core.FRACAO_VERMELHO
+                    cont_verm = cont_verm + 1 if achou else 0
+                    fase = piloto.passo(mov, cont_verm >= 2)
                     if inicio - ultimo_status > 0.25:
                         ultimo_status = inicio
                         m = "-" if mov is None else f"{mov:.2f}"
                         self.on_status(
                             f"{fase.upper()}  |  movimento: {m}  (parado < {(core.LIMIAR_MINIMO if piloto.base is None else max(core.LIMIAR_MINIMO, piloto.base*core.FRACAO_PARADO)):.2f})\n"
+                            f"vermelho: {verm*100:.2f}% (E quando >= {core.FRACAO_VERMELHO*100:.2f}%)"
+                            f"{'  -> APERTANDO E' if cont_verm >= 2 else ''}\n"
                             f"processando em {modo}")
                     resto = intervalo - (time.monotonic() - inicio)
                     if resto > 0:
                         time.sleep(resto)
         finally:
             piloto.soltar_tudo()  # nunca deixa tecla presa
+
+
+class ServicoJogadores:
+    """Função separada: captura a tela e marca jogadores (~7x/s). Não depende da corrida."""
+
+    def __init__(self):
+        self._parar = threading.Event()
+        self.caixas = []
+        self.modo = "carregando..."
+
+    def iniciar(self):
+        self._parar.clear()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def parar(self):
+        self._parar.set()
+
+    def _loop(self):
+        try:
+            det = jogadores.DetectorJogadores()
+        except Exception as e:  # noqa: BLE001
+            self.modo = f"erro: {e}"
+            return
+        self.modo = det.modo
+        with mss() as sct:
+            monitor = sct.monitors[1]
+            while not self._parar.is_set():
+                inicio = time.monotonic()
+                try:
+                    shot = sct.grab(monitor)
+                    bgra = core.np.frombuffer(shot.bgra, dtype=core.np.uint8).reshape(
+                        shot.height, shot.width, 4)
+                    self.caixas = det.detectar(bgra)
+                except Exception:  # noqa: BLE001
+                    self.caixas = []
+                time.sleep(max(0.02, 0.14 - (time.monotonic() - inicio)))
+        self.caixas = []
 
 
 class App(tk.Tk):
@@ -105,6 +155,8 @@ class App(tk.Tk):
 
         self.ativo = False
         self.auto = None
+        self.jog = None
+        self.jog_ativo = False
         self._status = "Parado."
         self._f8_antes = False
 
@@ -117,7 +169,45 @@ class App(tk.Tk):
         self.c.tag_bind("drag", "<B1-Motion>", self.move)
         self.c.tag_bind("close", "<Button-1>", lambda e: self.fechar())
         self.protocol("WM_DELETE_WINDOW", self.fechar)
+        self.overlay = None
         self.after(100, self.tick)
+
+    # ---------- camada transparente com as caixas dos jogadores ----------
+    def _criar_overlay(self):
+        ov = tk.Toplevel(self)
+        ov.overrideredirect(True)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        ov.geometry(f"{sw}x{sh}+0+0")
+        ov.configure(bg=KEY_OVERLAY)
+        ov.attributes("-topmost", True)
+        ov.attributes("-transparentcolor", KEY_OVERLAY)
+        cv = tk.Canvas(ov, width=sw, height=sh, bg=KEY_OVERLAY, highlightthickness=0)
+        cv.pack()
+        ov.update_idletasks()
+        try:  # clique passa direto pelo overlay (não atrapalha o jogo)
+            u = ctypes.windll.user32
+            hwnd = u.GetParent(ov.winfo_id()) or ov.winfo_id()
+            estilo = u.GetWindowLongW(hwnd, -20)
+            u.SetWindowLongW(hwnd, -20, estilo | 0x80000 | 0x20)  # LAYERED | TRANSPARENT
+        except Exception:  # noqa: BLE001
+            pass
+        self.overlay, self.overlay_cv = ov, cv
+
+    def _desenhar_caixas(self):
+        if not (self.jog_ativo and self.jog):
+            if self.overlay:
+                self.overlay_cv.delete("cx")
+            return
+        if self.overlay is None:
+            self._criar_overlay()
+        cv = self.overlay_cv
+        cv.delete("cx")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        for x1, y1, x2, y2, conf in list(self.jog.caixas):
+            X1, Y1, X2, Y2 = x1 * sw, y1 * sh, x2 * sw, y2 * sh
+            cv.create_rectangle(X1, Y1, X2, Y2, outline=COR_CAIXA, width=2, tags="cx")
+            cv.create_text(X1 + 2, max(10, Y1 - 8), anchor="w", fill=COR_CAIXA,
+                           text=f"JOGADOR {conf*100:.0f}%", font=("Segoe UI", 9, "bold"), tags="cx")
 
     def draw(self):
         c = self.c
@@ -134,31 +224,47 @@ class App(tk.Tk):
     def build_conteudo(self, f):
         f.columnconfigure(0, weight=1)
         lbl(f, "Corrida contínua — 100% local", 13, True, PURPLE).grid(row=0, column=0, sticky="w")
-        lbl(f, f"Pula a cada {core.INTERVALO_PULO:g}s · desvia de parede · F8 liga/desliga",
+        lbl(f, f"Pula a cada {core.INTERVALO_PULO:g}s · desvia de parede · E no vermelho · F8",
             9, color="#9a9aa5").grid(row=1, column=0, sticky="w", pady=(2, 0))
 
-        self.fn = tk.Frame(f, bg=PANEL, highlightthickness=2, highlightbackground="#2a2a33")
-        self.fn.grid(row=2, column=0, sticky="ew", pady=(12, 0))
-        self.fn.bind("<Button-1>", lambda e: self.alternar())
-        inner = tk.Frame(self.fn, bg=PANEL)
-        inner.pack(fill="x", padx=16, pady=10)
-        inner.bind("<Button-1>", lambda e: self.alternar())
-        self.lbl_titulo = lbl(inner, "IA PRISÃO RP", 13, True, "white")
-        self.lbl_titulo.pack(anchor="w")
-        self.lbl_titulo.bind("<Button-1>", lambda e: self.alternar())
-        self.lbl_estado = lbl(inner, "DESATIVADA", 9, True, "#80808c")
-        self.lbl_estado.pack(anchor="w")
-        self.lbl_estado.bind("<Button-1>", lambda e: self.alternar())
-        for w_ in (self.lbl_titulo, self.lbl_estado):
-            w_.configure(bg=PANEL)
+        self.fn, self.lbl_estado = self._card(f, 2, "IA PRISÃO RP", self.alternar)
+        self.fn_j, self.lbl_estado_j = self._card(f, 3, "VER PLAYERS", self.alternar_jogadores)
 
-        lbl(f, "Status:").grid(row=3, column=0, sticky="w", pady=(12, 0))
-        self.status = tk.Text(f, height=4, wrap="word", bg=PANEL, fg=FG, relief="flat", bd=0,
+        lbl(f, "Status:").grid(row=4, column=0, sticky="w", pady=(12, 0))
+        self.status = tk.Text(f, height=5, wrap="word", bg=PANEL, fg=FG, relief="flat", bd=0,
                               highlightthickness=1, highlightbackground="#2a2a33",
                               font=("Consolas", 9), padx=6, pady=4)
-        self.status.grid(row=4, column=0, sticky="nsew")
+        self.status.grid(row=5, column=0, sticky="nsew")
         self.status.configure(state="disabled")
-        f.rowconfigure(4, weight=1)
+        f.rowconfigure(5, weight=1)
+
+    def _card(self, f, linha, titulo, comando):
+        card = tk.Frame(f, bg=PANEL, highlightthickness=2, highlightbackground="#2a2a33")
+        card.grid(row=linha, column=0, sticky="ew", pady=(10, 0))
+        inner = tk.Frame(card, bg=PANEL)
+        inner.pack(fill="x", padx=16, pady=8)
+        t = lbl(inner, titulo, 13, True, "white")
+        t.pack(anchor="w")
+        est = lbl(inner, "DESATIVADA", 9, True, "#80808c")
+        est.pack(anchor="w")
+        for w_ in (card, inner, t, est):
+            w_.configure(bg=PANEL)
+            w_.bind("<Button-1>", lambda e, c=comando: c())
+        return card, est
+
+    def alternar_jogadores(self):
+        if not self.jog_ativo:
+            self.jog_ativo = True
+            self.fn_j.configure(highlightbackground=PURPLE)
+            self.lbl_estado_j.configure(text="ATIVADA", fg=PURPLE)
+            self.jog = ServicoJogadores()
+            self.jog.iniciar()
+        else:
+            self.jog_ativo = False
+            self.fn_j.configure(highlightbackground="#2a2a33")
+            self.lbl_estado_j.configure(text="DESATIVADA", fg="#80808c")
+            if self.jog:
+                self.jog.parar()
 
     # a thread só escreve a string; a UI lê no tick (tkinter não é thread-safe)
     def set_status(self, texto):
@@ -177,7 +283,11 @@ class App(tk.Tk):
         if f8 and not self._f8_antes:
             self.alternar()
         self._f8_antes = f8
-        self.after(100, self.tick)
+        if self.jog_ativo and self.jog:
+            self.lbl_estado_j.configure(
+                text=f"ATIVADA — {len(self.jog.caixas)} jogador(es) · {self.jog.modo}")
+        self._desenhar_caixas()
+        self.after(70, self.tick)
 
     def alternar(self):
         if not self.ativo:
@@ -195,6 +305,8 @@ class App(tk.Tk):
             self.set_status("Parado.")
 
     def fechar(self):
+        if self.jog:
+            self.jog.parar()
         if self.auto:
             self.auto.parar()
             time.sleep(0.2)  # dá tempo da thread soltar as teclas
