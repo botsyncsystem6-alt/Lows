@@ -27,7 +27,7 @@ pdi.FAILSAFE = False
 
 BG, PANEL, PURPLE, FG, KEY = "#0d0d0f", "#1a1a20", "#c800ff", "#e8e8e8", "#010101"
 KEY_OVERLAY, COR_CAIXA = "#010102", "#00ff55"   # verde (não confunde com a detecção de vermelho)
-W, H, R = 420, 440, 18
+W, H, R = 420, 470, 18
 VK_F8 = 0x77
 CONTAGEM = 3  # segundos pra você clicar no jogo antes de começar
 
@@ -107,12 +107,15 @@ class Automacao:
 
 
 class ServicoJogadores:
-    """Função separada: captura a tela e marca jogadores (~7x/s). Não depende da corrida."""
+    """Função separada: captura a tela e detecta jogadores o mais rápido que der.
+    O desenho é feito pela interface a ~60 quadros/s com suavização e previsão de
+    movimento (Rastreador), então não pisca nem "corta" entre uma detecção e outra."""
 
     def __init__(self):
         self._parar = threading.Event()
-        self.caixas = []
+        self.rastreador = jogadores.Rastreador()
         self.modo = "carregando..."
+        self.fps = 0.0
 
     def iniciar(self):
         self._parar.clear()
@@ -121,9 +124,12 @@ class ServicoJogadores:
     def parar(self):
         self._parar.set()
 
+    def pessoas(self):
+        return self.rastreador.instantaneo()
+
     def _loop(self):
         try:
-            det = jogadores.DetectorJogadores()
+            det = jogadores.criar_detector()
         except Exception as e:  # noqa: BLE001
             self.modo = f"erro: {e}"
             return
@@ -136,11 +142,13 @@ class ServicoJogadores:
                     shot = sct.grab(monitor)
                     bgra = core.np.frombuffer(shot.bgra, dtype=core.np.uint8).reshape(
                         shot.height, shot.width, 4)
-                    self.caixas = det.detectar(bgra)
+                    self.rastreador.atualizar(det.detectar(bgra))
                 except Exception:  # noqa: BLE001
-                    self.caixas = []
-                time.sleep(max(0.02, 0.14 - (time.monotonic() - inicio)))
-        self.caixas = []
+                    self.rastreador.atualizar([])
+                gasto = time.monotonic() - inicio
+                self.fps = 0.8 * self.fps + 0.2 * (1.0 / max(gasto, 1e-3))
+                time.sleep(max(0.0, 0.025 - gasto))   # sem pausa extra: roda o mais rápido possível
+        self.rastreador.atualizar([])
 
 
 class App(tk.Tk):
@@ -158,6 +166,7 @@ class App(tk.Tk):
         self.auto = None
         self.jog = None
         self.jog_ativo = False
+        self.estilo = "esqueleto"   # ou "caixa"
         self._status = "Parado."
         self._f8_antes = False
 
@@ -172,6 +181,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.fechar)
         self.overlay = None
         self.after(100, self.tick)
+        self.after(100, self._loop_overlay)
 
     # ---------- camada transparente com as caixas dos jogadores ----------
     def _criar_overlay(self):
@@ -204,11 +214,30 @@ class App(tk.Tk):
         cv = self.overlay_cv
         cv.delete("cx")
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        for x1, y1, x2, y2, conf in list(self.jog.caixas):
-            X1, Y1, X2, Y2 = x1 * sw, y1 * sh, x2 * sw, y2 * sh
-            cv.create_rectangle(X1, Y1, X2, Y2, outline=COR_CAIXA, width=2, tags="cx")
-            cv.create_text(X1 + 2, max(10, Y1 - 8), anchor="w", fill=COR_CAIXA,
-                           text="JOGADOR", font=("Segoe UI", 9, "bold"), tags="cx")
+        for caixa, kps in self.jog.pessoas():
+            x1, y1, x2, y2 = caixa[0] * sw, caixa[1] * sh, caixa[2] * sw, caixa[3] * sh
+            if self.estilo == "esqueleto" and kps is not None:
+                ok = kps[:, 2] >= jogadores.KP_CONF_MIN
+                for p, q in jogadores.OSSOS:
+                    if ok[p] and ok[q]:
+                        cv.create_line(kps[p, 0] * sw, kps[p, 1] * sh, kps[q, 0] * sw, kps[q, 1] * sh,
+                                       fill=COR_CAIXA, width=3, capstyle="round", tags="cx")
+                for i in range(17):
+                    if ok[i]:
+                        x, y = kps[i, 0] * sw, kps[i, 1] * sh
+                        cv.create_oval(x - 3, y - 3, x + 3, y + 3, fill=COR_CAIXA, outline="", tags="cx")
+                if ok[0]:  # cabeça
+                    r = max(6, (y2 - y1) * 0.07)
+                    x, y = kps[0, 0] * sw, kps[0, 1] * sh
+                    cv.create_oval(x - r, y - r, x + r, y + r, outline=COR_CAIXA, width=3, tags="cx")
+            else:
+                cv.create_rectangle(x1, y1, x2, y2, outline=COR_CAIXA, width=2, tags="cx")
+                cv.create_text(x1 + 2, max(10, y1 - 8), anchor="w", fill=COR_CAIXA,
+                               text="JOGADOR", font=("Segoe UI", 9, "bold"), tags="cx")
+
+    def _loop_overlay(self):
+        self._desenhar_caixas()
+        self.after(16, self._loop_overlay)   # ~60 quadros por segundo
 
     def draw(self):
         c = self.c
@@ -231,13 +260,19 @@ class App(tk.Tk):
         self.fn, self.lbl_estado = self._card(f, 2, "IA PRISÃO RP", self.alternar)
         self.fn_j, self.lbl_estado_j = self._card(f, 3, "VER PLAYERS", self.alternar_jogadores)
 
-        lbl(f, "Status:").grid(row=4, column=0, sticky="w", pady=(12, 0))
+        self.lbl_estilo = tk.Label(f, text="", bg=BG, fg=PURPLE, anchor="w", cursor="hand2",
+                                   font=("Segoe UI", 9, "bold"))
+        self.lbl_estilo.grid(row=4, column=0, sticky="w", pady=(6, 0))
+        self.lbl_estilo.bind("<Button-1>", lambda e: self.trocar_estilo())
+        self._atualiza_estilo()
+
+        lbl(f, "Status:").grid(row=5, column=0, sticky="w", pady=(8, 0))
         self.status = tk.Text(f, height=5, wrap="word", bg=PANEL, fg=FG, relief="flat", bd=0,
                               highlightthickness=1, highlightbackground="#2a2a33",
                               font=("Consolas", 9), padx=6, pady=4)
-        self.status.grid(row=5, column=0, sticky="nsew")
+        self.status.grid(row=6, column=0, sticky="nsew")
         self.status.configure(state="disabled")
-        f.rowconfigure(5, weight=1)
+        f.rowconfigure(6, weight=1)
 
     def _card(self, f, linha, titulo, comando):
         card = tk.Frame(f, bg=PANEL, highlightthickness=2, highlightbackground="#2a2a33")
@@ -252,6 +287,14 @@ class App(tk.Tk):
             w_.configure(bg=PANEL)
             w_.bind("<Button-1>", lambda e, c=comando: c())
         return card, est
+
+    def _atualiza_estilo(self):
+        nome = "ESQUELETO (palitos)" if self.estilo == "esqueleto" else "CAIXA"
+        self.lbl_estilo.configure(text=f"Estilo dos players: {nome}  — clique para trocar")
+
+    def trocar_estilo(self):
+        self.estilo = "caixa" if self.estilo == "esqueleto" else "esqueleto"
+        self._atualiza_estilo()
 
     def alternar_jogadores(self):
         if not self.jog_ativo:
@@ -286,8 +329,7 @@ class App(tk.Tk):
         self._f8_antes = f8
         if self.jog_ativo and self.jog:
             self.lbl_estado_j.configure(
-                text=f"ATIVADA — {len(self.jog.caixas)} jogador(es) · {self.jog.modo}")
-        self._desenhar_caixas()
+                text=f"ATIVADA — {len(self.jog.pessoas())} jogador(es) · {self.jog.fps:.0f} det/s · {self.jog.modo}")
         self.after(70, self.tick)
 
     def alternar(self):
