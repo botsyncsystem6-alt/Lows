@@ -19,6 +19,8 @@ import time
 import cv2
 import numpy as np
 
+import jogadores
+
 # ---------------- ajustes ----------------
 LOOP_HZ = 30
 LARGURA_PEQ, ALTURA_PEQ = 128, 72
@@ -50,6 +52,11 @@ FRACAO_VERMELHO = 0.0015    # % da área analisada que precisa ser vermelha (0.0
 ROI_VERMELHO = (0.10, 0.10, 0.80, 0.85)   # x1, y1, x2, y2
 # o que conta como "vermelho" (HSV do OpenCV: matiz 0-179)
 VERMELHO_MATIZ_MAX, VERMELHO_SAT_MIN, VERMELHO_VAL_MIN = 6, 170, 130
+
+# --- ir em direção ao vermelho ---
+ZONA_MORTA = 0.06           # vermelho dentro de ±6% do centro da tela = "de frente", só anda reto
+FRACAO_CHEGOU = 0.02        # vermelho ocupa >= 2% da área analisada e centralizado = chegou: para e só aperta E
+MEMORIA_ALVO = 0.35         # segundos lembrando do vermelho depois que some (evita tremedeira)
 
 USAR_GPU = True            # usa OpenCL (GPU) no redimensionamento quando existir
 
@@ -89,18 +96,37 @@ class Visao:
         g = cv2.cvtColor(p, cv2.COLOR_BGRA2GRAY)
         return cv2.GaussianBlur(g, (3, 3), 0)
 
-    def vermelho(self):
-        """Fração (0-1) da área analisada que está vermelha no último frame."""
+    def proprio(self, margem=0.04):
+        """Caixa (frações) do SEU personagem laranja, ou None. Usada pra não confundir o cabelo ruivo com vermelho."""
         if self.pequeno is None:
-            return 0.0
-        x1, y1, x2, y2 = ROI_VERMELHO
+            return None
+        p, _ = jogadores.separar_proprio(jogadores.blobs_laranja(self.pequeno))
+        if p is None:
+            return None
+        return (max(0, p[0] - margem), max(0, p[1] - margem), min(1, p[2] + margem), min(1, p[3] + margem))
+
+    def vermelho(self, excluir=None):
+        """(fração 0-1 da área analisada que é vermelha, x do centro do vermelho 0-1 ou None)."""
+        if self.pequeno is None:
+            return 0.0, None
         h, w = self.pequeno.shape[:2]
-        roi = self.pequeno[int(h * y1):int(h * y2), int(w * x1):int(w * x2), :3]
-        hsv = cv2.cvtColor(np.ascontiguousarray(roi), cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(np.ascontiguousarray(self.pequeno[..., :3]), cv2.COLOR_BGR2HSV)
         hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-        vermelho = ((hue <= VERMELHO_MATIZ_MAX) | (hue >= 179 - VERMELHO_MATIZ_MAX)) \
+        verm = ((hue <= VERMELHO_MATIZ_MAX) | (hue >= 179 - VERMELHO_MATIZ_MAX)) \
             & (sat >= VERMELHO_SAT_MIN) & (val >= VERMELHO_VAL_MIN)
-        return float(vermelho.mean())
+        x1, y1, x2, y2 = ROI_VERMELHO
+        roi = np.zeros((h, w), dtype=bool)
+        roi[int(h * y1):int(h * y2), int(w * x1):int(w * x2)] = True
+        area_roi = roi.sum()
+        valido = roi.copy()
+        for ex1, ey1, ex2, ey2 in (excluir or []):
+            valido[int(h * ey1):int(np.ceil(h * ey2)), int(w * ex1):int(np.ceil(w * ex2))] = False
+        verm &= valido
+        n = int(verm.sum())
+        if n == 0:
+            return 0.0, None
+        xs = np.nonzero(verm)[1]
+        return n / float(area_roi), float(xs.mean()) / w
 
     def movimento(self, bgra):
         """Mudança média na periferia entre este frame e o anterior (0 = congelado)."""
@@ -155,17 +181,40 @@ class Piloto:
         self.ultimas_batidas = []
         self.ultimo_passo = t
         self.fase = "correndo"
+        self.alvo_vis = None
+        self.t_alvo = 0.0
 
-    def passo(self, movimento, vermelho=False):
-        """Chamado a cada quadro. movimento = mudança média da tela (ou None no 1º quadro)."""
+    def passo(self, movimento, alvo=None):
+        """Chamado a cada quadro.
+        movimento = mudança média da tela (ou None no 1º quadro).
+        alvo = (x_do_vermelho 0-1, fração de vermelho) quando há vermelho, senão None."""
         t = self._agora()
 
-        # 1) corre sempre
-        self._segurar(TECLA_FRENTE)
-        self._segurar(TECLA_CORRER)
+        # 0) vermelho: lembra um instante pra não tremer quando some por 1 quadro
+        if alvo is not None:
+            self.alvo_vis, self.t_alvo = alvo, t
+        elif self.alvo_vis is not None and t - self.t_alvo < MEMORIA_ALVO:
+            alvo = self.alvo_vis
+        else:
+            self.alvo_vis = None
+        vermelho = alvo is not None
+        chegou = False
+        quer = None
+        if vermelho:
+            erro = alvo[0] - 0.5
+            quer = TECLA_ESQ if erro < -ZONA_MORTA else TECLA_DIR if erro > ZONA_MORTA else None
+            chegou = quer is None and alvo[1] >= FRACAO_CHEGOU
+
+        # 1) corre sempre (menos quando já chegou no vermelho)
+        if chegou:
+            self._soltar(TECLA_FRENTE)
+            self._soltar(TECLA_CORRER)
+        else:
+            self._segurar(TECLA_FRENTE)
+            self._segurar(TECLA_CORRER)
 
         # 2) pulo a cada 3 s (toque curto, sem soltar W/Shift)
-        if t >= self.proximo_pulo:
+        if t >= self.proximo_pulo and not chegou:
             self._segurar(TECLA_PULAR)
             self.fim_pulo = t + DURACAO_PULO
             self.proximo_pulo += INTERVALO_PULO
@@ -181,6 +230,22 @@ class Piloto:
             self.proximo_e = t + INTERVALO_E
         if TECLA_E in self._seguradas and (t >= self.fim_e or not vermelho):
             self._soltar(TECLA_E)
+
+        # 2c) em direção ao vermelho: tem prioridade sobre desviar de parede
+        if vermelho:
+            if self.fase != "correndo":
+                self.fase = "correndo"
+            for k in (TECLA_ESQ, TECLA_DIR):
+                if k != quer:
+                    self._soltar(k)
+            if quer:
+                self._segurar(quer)
+            self.parado = 0
+            self.ate_julgar = t + GRACA_APOS_VIRAR
+            return "chegou: só E" if chegou else "indo ao vermelho"
+        elif self.fase == "correndo":
+            self._soltar(TECLA_ESQ)   # sem alvo e sem manobra: solta o volante
+            self._soltar(TECLA_DIR)
 
         # 3) virada em andamento (A ou D junto com W/Shift, que continuam apertados)
         if self.fase != "correndo":
