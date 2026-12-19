@@ -10,8 +10,12 @@ jogador estiver dentro do círculo, a câmera é puxada e fica cravada nela.
 import ctypes
 import math
 import os
+import threading
 import time
 from ctypes import wintypes
+
+import captura
+import jogadores
 
 # ---------------- ajustes ----------------
 RAIO_MIN, RAIO_MAX, RAIO_INICIAL = 40, 700, 220   # raio do círculo em pixels
@@ -23,6 +27,9 @@ ESPERA_APOS_MOVER = 0.02    # s: espera o quadro refletir o movimento antes de c
 IDADE_ALVO_MAX = 0.25       # s: alvo mais velho que isso some do overlay
 CONFIRMAR_QUADROS = 2       # só puxa depois de ver o MESMO alvo em N detecções seguidas (mata fantasma de 1 quadro)
 TOLERANCIA_ALVO = 0.6       # mesma pessoa = ponto de mira se mexeu menos que isso x altura da box
+REGIAO_FATOR = 1.5          # recorte analisado = diâmetro do círculo x isso (folga pra cabeça/pés de quem está na borda)
+REGIAO_MIN = 256            # menor recorte, em pixels
+PUXE_HZ_PADRAO = 60         # ciclos por segundo do loop do puxe (só roda quando há quadro novo)
 OFFSET_X, OFFSET_Y = 0, 0   # se a sua mira não for no centro exato da tela, ajuste aqui (px)
 
 # só mexe a câmera com o cursor OCULTO (jogo em modo câmera) e o jogo em foco.
@@ -100,6 +107,7 @@ class Puxe:
         self._res = [0.0, 0.0]    # resto fracionário do movimento (não perde correção pequena)
         self._ult = None          # (ax, ay, t) do último candidato, pra confirmar
         self._hits = 0
+        self.lat_ms = 0.0         # latência medida: do quadro capturado até a câmera mexer
 
     def definir_raio(self, v):
         self.raio = float(min(RAIO_MAX, max(RAIO_MIN, v)))
@@ -121,8 +129,26 @@ class Puxe:
                 melhor = (d, (x1 * w, y1 * h, x2 * w, y2 * h, ax, ay))
         return melhor[1] if melhor else None
 
-    def processar(self, deteccoes, w, h):
-        """Chamado a cada detecção nova. deteccoes em frações 0-1; w, h em pixels."""
+    def regiao(self, W, H):
+        """Recorte da tela que cobre o círculo: ((esq, topo, dir, base), lado)."""
+        lado = int(max(REGIAO_MIN, min(2 * self.raio * REGIAO_FATOR, min(W, H))))
+        lado -= lado % 2
+        cx, cy = W / 2.0 + OFFSET_X, H / 2.0 + OFFSET_Y
+        l = int(min(max(0, cx - lado / 2), W - lado))
+        t = int(min(max(0, cy - lado / 2), H - lado))
+        return (l, t, l + lado, t + lado), lado
+
+    def processar(self, deteccoes, w, h, t_captura=None):
+        """Chamado a cada detecção nova. deteccoes em frações 0-1 da tela; w, h em pixels.
+        t_captura = instante (monotonic) em que o quadro foi capturado, pra medir a latência."""
+        try:
+            self._processar(deteccoes, w, h)
+        finally:
+            if t_captura is not None:
+                ms = (self._agora() - t_captura) * 1000.0
+                self.lat_ms = ms if self.lat_ms == 0.0 else 0.8 * self.lat_ms + 0.2 * ms
+
+    def _processar(self, deteccoes, w, h):
         self.centro = (w / 2.0 + OFFSET_X, h / 2.0 + OFFSET_Y)
         if not self.ativo:
             self.alvo = None
@@ -167,3 +193,77 @@ class Puxe:
         if a is None or self._agora() - self.t_alvo > IDADE_ALVO_MAX:
             return None
         return a
+
+
+# =====================================================================
+#  Loop próprio do PUXE (separado do VER PLAYERS, pra ter a menor latência)
+# =====================================================================
+def _timer_fino(ligar):
+    """Relógio do Windows em 1 ms e prioridade acima do normal nessa thread."""
+    try:
+        m = ctypes.windll.winmm
+        (m.timeBeginPeriod if ligar else m.timeEndPeriod)(1)
+        if ligar:
+            k = ctypes.windll.kernel32
+            k.GetCurrentThread.restype = ctypes.c_void_p
+            k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            k.SetThreadPriority(k.GetCurrentThread(), 1)   # ABOVE_NORMAL
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class ServicoPuxe:
+    """Captura SÓ a área do círculo, roda o modelo pequeno (320) e puxa a câmera.
+    Só processa quando existe quadro novo na tela (não gasta GPU à toa)."""
+
+    def __init__(self, puxe, criar_detector=jogadores.criar_detector):
+        self.puxe = puxe
+        self._criar = criar_detector
+        self._parar = threading.Event()
+        self.hz = PUXE_HZ_PADRAO
+        self.hz_real = 0.0
+        self.erro = None
+        self.modo = "carregando..."
+
+    def iniciar(self):
+        self._parar.clear()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def parar(self):
+        self._parar.set()
+
+    def _loop(self):
+        try:
+            det = self._criar((jogadores.NOME_MODELO_PEQUENO, jogadores.NOME_MODELO))
+        except Exception as e:  # noqa: BLE001
+            self.erro, self.modo = str(e), "SEM MODELO"
+            return
+        self.modo = det.modo
+        _timer_fino(True)
+        try:
+            W, H = captura.tamanho()
+            serial, ult = -1, time.monotonic()
+            while not self._parar.is_set():
+                inicio = time.monotonic()
+                try:
+                    reg, lado = self.puxe.regiao(W, H)
+                    rec, serial = captura.capturar_regiao(reg, serial)
+                    if rec is None:                    # nenhum quadro novo: não gasta GPU
+                        time.sleep(0.001)
+                        continue
+                    t_cap = time.monotonic()
+                    dets = det.detectar(rec, regiao=(reg[0], reg[1], lado, lado), tela=(W, H))
+                    self.puxe.processar(dets, W, H, t_cap)
+                    self.erro = None
+                except Exception as e:  # noqa: BLE001
+                    self.erro = f"falha no puxe: {e}"
+                    time.sleep(0.1)
+                    continue
+                fim = time.monotonic()
+                self.hz_real = 0.9 * self.hz_real + 0.1 * (1.0 / max(fim - ult, 1e-3))
+                ult = fim
+                resto = 1.0 / max(1.0, self.hz) - (fim - inicio)
+                if resto > 0:
+                    time.sleep(resto)
+        finally:
+            _timer_fino(False)

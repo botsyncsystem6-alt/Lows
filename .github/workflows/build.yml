@@ -2,24 +2,41 @@ name: Build EXE
 on:
   push:
   workflow_dispatch:
+    inputs:
+      backend:
+        description: "IA na GPU: directml (qualquer placa, padrao) ou cuda (NVIDIA; o PC precisa ter CUDA + cuDNN)"
+        type: choice
+        options: [directml, cuda]
+        default: directml
 jobs:
   modelo:
     # Gera o modelo de pose (esqueleto). Se falhar, o build FALHA (antes ele seguia sem
     # o modelo e o app caía num modo de cor que desenhava caixas fantasma).
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ultralytics onnx onnxruntime
+      - run: pip install ultralytics onnx onnxruntime onnxconverter-common
+      - name: Modelo 320 (recorte do círculo, PUXE TESTE)
+        run: |
+          yolo export model=yolov8n-pose.pt format=onnx imgsz=320 opset=12
+          Rename-Item yolov8n-pose.onnx yolov8n-pose-320.onnx
       - run: yolo export model=yolov8n-pose.pt format=onnx imgsz=640 opset=12
-      - run: dir yolov8n-pose.onnx
+      - name: Modelo FP16 (VER PLAYERS na GPU). Se falhar, o app usa o FP32.
+        continue-on-error: true
+        run: python converter_fp16.py yolov8n-pose.onnx yolov8n-pose-fp16.onnx
+      - run: dir *.onnx
       - name: Conferir que o modelo carrega
         run: python -c "import onnxruntime as o; s=o.InferenceSession('yolov8n-pose.onnx', providers=['CPUExecutionProvider']); print('entrada', s.get_inputs()[0].shape, 'saida', s.get_outputs()[0].shape)"
       - uses: actions/upload-artifact@v4
         with:
           name: modelo
-          path: yolov8n-pose.onnx
+          path: |
+            yolov8n-pose.onnx
+            yolov8n-pose-320.onnx
+            yolov8n-pose-fp16.onnx
 
   build:
     needs: modelo
@@ -33,7 +50,13 @@ jobs:
         with:
           name: modelo
           path: .
-      - run: pip install mss numpy opencv-python-headless pydirectinput onnxruntime-directml comtypes glfw PyOpenGL pyinstaller
+      - name: Instalar dependencias (onnxruntime conforme o backend escolhido)
+        run: |
+          pip install mss numpy opencv-python-headless pydirectinput comtypes glfw PyOpenGL pyinstaller
+          if ('${{ github.event.inputs.backend }}' -eq 'cuda') { pip install onnxruntime-gpu; Write-Host 'backend: CUDA (onnxruntime-gpu)' } else { pip install onnxruntime-directml; Write-Host 'backend: DirectML' }
+      - name: Ícones SVG da interface (opcional, sem isso o app abre sem ícones)
+        continue-on-error: true
+        run: pip install tksvg
       - name: Captura pela GPU (opcional, o app cai pro mss se não existir)
         continue-on-error: true
         run: pip install dxcam --no-deps
@@ -41,11 +64,16 @@ jobs:
       - name: Gerar EXE
         run: |
           if (-not (Test-Path yolov8n-pose.onnx)) { throw 'modelo de pose nao encontrado' }
+          if (-not (Test-Path yolov8n-pose-320.onnx)) { throw 'modelo de pose 320 nao encontrado' }
           $opts = @('--onefile','--noconsole','--name','RPAuto','--collect-all','cv2','--collect-all','onnxruntime',
                     '--collect-all','glfw','--collect-all','OpenGL',
                     '--hidden-import','core','--hidden-import','jogadores','--hidden-import','captura',
                     '--hidden-import','puxe','--hidden-import','gpu_overlay',
-                    '--add-data','yolov8n-pose.onnx;.')
+                    '--hidden-import','rastreio','--hidden-import','detector_players','--hidden-import','overlay_players','--hidden-import','icones','--hidden-import','tema','--hidden-import','streammode',
+                    '--add-data','yolov8n-pose.onnx;.','--add-data','yolov8n-pose-320.onnx;.')
+          if (Test-Path yolov8n-pose-fp16.onnx) { $opts += @('--add-data','yolov8n-pose-fp16.onnx;.'); Write-Host 'modelo FP16 embutido' } else { Write-Host 'sem modelo FP16: VER PLAYERS usa FP32' }
+          pip show tksvg *> $null
+          if ($LASTEXITCODE -eq 0) { $opts += @('--collect-all','tksvg'); Write-Host 'tksvg: icones SVG embutidos' } else { Write-Host 'sem tksvg: interface sem icones' }
           pip show dxcam *> $null
           if ($LASTEXITCODE -eq 0) { $opts += @('--collect-all','dxcam','--collect-all','comtypes'); Write-Host 'dxcam: captura pela GPU embutida' } else { Write-Host 'sem dxcam: captura por mss' }
           pyinstaller @opts app.py

@@ -31,11 +31,14 @@ class _Dx:
         if f is None:
             raise RuntimeError("dxcam sem quadro")
         self.ultimo = f
+        self.serial = 1                       # cresce a cada quadro NOVO da tela
+        self.tam = (f.shape[1], f.shape[0])   # (largura, altura)
 
     def grab(self):
         f = self.cam.grab()          # devolve None se a tela não mudou desde o último
         if f is not None:
             self.ultimo = f
+            self.serial += 1
         return self.ultimo
 
 
@@ -46,8 +49,11 @@ class _Mss:
         from mss import mss
         self.sct = mss()
         self.mon = self.sct.monitors[1]
+        self.serial = 0
+        self.tam = (self.mon["width"], self.mon["height"])
 
     def grab(self):
+        self.serial += 1
         s = self.sct.grab(self.mon)
         return np.frombuffer(s.bgra, dtype=np.uint8).reshape(s.height, s.width, 4)
 
@@ -59,19 +65,48 @@ def _criar():
         return _Mss()
 
 
+def _pegar():
+    """Pega o quadro atual (chamar com _lock). Se a GPU falhar no meio, cai pro mss."""
+    global _inst
+    if _inst is None:
+        _inst = _criar()
+    try:
+        return _inst.grab()
+    except Exception:  # noqa: BLE001
+        if isinstance(_inst, _Dx):
+            _inst = _Mss()
+            return _inst.grab()
+        raise
+
+
 def capturar():
     """Devolve um quadro BGRA (h, w, 4) uint8. Seguro pra chamar de várias threads."""
+    with _lock:
+        return _pegar()
+
+
+def tamanho():
+    """(largura, altura) da tela capturada."""
     global _inst
     with _lock:
         if _inst is None:
             _inst = _criar()
-        try:
-            return _inst.grab()
-        except Exception:  # noqa: BLE001
-            if isinstance(_inst, _Dx):      # GPU falhou no meio do caminho: volta pro mss
-                _inst = _Mss()
-                return _inst.grab()
-            raise
+        return _inst.tam
+
+
+def capturar_regiao(regiao, serial_visto):
+    """Recorte (esq, topo, dir, base) do quadro mais novo.
+    Devolve (recorte BGRA, serial). Se não houve quadro novo desde `serial_visto`, recorte = None.
+    O número de quadro é compartilhado: se a outra thread já pegou o quadro novo, aqui também conta."""
+    with _lock:
+        f = _pegar()
+        if _inst.serial == serial_visto:
+            return None, serial_visto
+        h, w = f.shape[:2]
+        l, t, r, b = regiao
+        l, t = max(0, min(w - 1, int(l))), max(0, min(h - 1, int(t)))
+        r, b = max(l + 1, min(w, int(r))), max(t + 1, min(h, int(b)))
+        return np.ascontiguousarray(f[t:b, l:r]), _inst.serial
 
 
 def nome():

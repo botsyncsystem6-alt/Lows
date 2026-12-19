@@ -25,6 +25,9 @@ SEGMENTOS = 128
 ESPESSURA = 3.0
 
 
+import streammode as _sm
+
+
 class OverlayGPU:
     def __init__(self, puxe):
         self.puxe = puxe
@@ -89,9 +92,13 @@ class OverlayGPU:
 
             cor = [c / 255.0 for c in jogadores.COR_OVERLAY_RGB]
             ultima_chave, ultimo_desenho = None, 0.0
+            aplicado = None   # stream mode já aplicado nesta janela
             while not self._parar.is_set() and not glfw.window_should_close(janela):
                 t0 = time.monotonic()
                 glfw.poll_events()
+                if _sm.ATIVO != aplicado:   # STREAM MODE: janela some da captura
+                    aplicado = _sm.ATIVO
+                    _sm.aplicar(glfw.get_win32_window(janela), aplicado)
                 # círculo parado e sem alvo novo = nada pra redesenhar: a GPU descansa
                 p = self.puxe
                 a = p.alvo_recente() if p.ativo else None

@@ -8,6 +8,7 @@ Atalho: F8 liga/desliga (funciona mesmo com o jogo em foco).
 """
 import contextlib
 import ctypes
+import multiprocessing
 import threading
 import time
 import tkinter as tk
@@ -16,9 +17,15 @@ import pydirectinput as pdi
 
 import captura
 import core
+import detector_players
 import gpu_overlay
+import icones
 import jogadores
+import overlay_players
 import puxe
+import rastreio
+import streammode
+from tema import (BG, CD, DV, LN, ROXO, TXT_OFF, DICA, FONTE, Cartao, Menu, rrect)
 
 try:  # coordenadas reais da tela (overlay alinhado com a captura)
     ctypes.windll.user32.SetProcessDPIAware()
@@ -28,26 +35,31 @@ except Exception:  # noqa: BLE001
 pdi.PAUSE = 0
 pdi.FAILSAFE = False
 
-BG, PANEL, PURPLE, FG, KEY = "#0d0d0f", "#1a1a20", "#c800ff", "#e8e8e8", "#010101"
+KEY, FG, PURPLE = "#010101", "#e6e9ee", ROXO          # KEY = cor que vira transparente (cantos arredondados)
+MUTED, OK, ERRO = "#7d8794", "#3ecf8e", "#ef5b5b"
 KEY_OVERLAY = "#010102"
 COR_CAIXA = "#%02x%02x%02x" % jogadores.COR_OVERLAY_RGB   # verde (não confunde com o vermelho; o detector apaga essa cor do quadro)
-W, H, R = 420, 690, 18
+W, H, R = 800, 540, 14
+SIDE, TOP, FOOT = 200, 60, 24      # largura do menu lateral · altura do topo · altura do rodapé
 VK_F8 = 0x77
-VK_F9, VK_PGUP, VK_PGDN = 0x78, 0x21, 0x22   # F9 liga/desliga o puxe · PgUp/PgDn aumenta/diminui o círculo
+VK_F9, VK_PGUP, VK_PGDN = 0x78, 0x21, 0x22
+VK_Y = 0x59    # Y liga/desliga o STREAM MODE (some da live/gravação)
+VK_F7 = 0x76   # F7: marca o seu personagem (calibração do filtro "não me ver")   # F9 liga/desliga o puxe · PgUp/PgDn aumenta/diminui o círculo
 PASSO_TECLA_RAIO = 6
-DET_HZ_PADRAO = 30   # detecções por segundo (menos = placa de vídeo mais folgada)
+DET_HZ_PADRAO = 30   # detecções por segundo do VER PLAYERS (menos = placa de vídeo mais folgada)
 CONTAGEM = 3  # segundos pra você clicar no jogo antes de começar
 
 
-def rrect(c, x1, y1, x2, y2, r, **kw):
-    pts = [x1+r, y1, x2-r, y1, x2, y1, x2, y1+r, x2, y2-r, x2, y2,
-           x2-r, y2, x1+r, y2, x1, y2, x1, y2-r, x1, y1+r, x1, y1]
-    return c.create_polygon(pts, smooth=True, **kw)
-
-
-def lbl(parent, text, size=10, bold=False, color=FG):
-    return tk.Label(parent, text=text, bg=BG, fg=color, anchor="w",
+def lbl(parent, text, size=10, bold=False, color=FG, bg=BG):
+    return tk.Label(parent, text=text, bg=bg, fg=color, anchor="w",
                     font=("Segoe UI", size, "bold" if bold else "normal"))
+
+
+def mistura(a, b, t):
+    """Cor intermediária entre dois #rrggbb (t de 0 a 1), pro degradê do cabeçalho."""
+    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(ca, cb))
 
 
 class Automacao:
@@ -119,7 +131,8 @@ class ServicoJogadores:
         self._parar = threading.Event()
         self.hz = DET_HZ_PADRAO
         self.ao_detectar = ao_detectar   # chamado a cada detecção nova: (deteccoes, largura_px, altura_px)
-        self.rastreador = jogadores.Rastreador()
+        self.new_players = True   # modo automático de alcance (liga/desliga ao vivo pela interface)
+        self.rastreador = rastreio.RastreadorKalman()   # Kalman: firme e sem atraso entre detecções
         self.modo = "carregando..."
         self.erro = None          # motivo de não estar funcionando (mostrado na tela)
         self.fps = 0.0
@@ -136,7 +149,7 @@ class ServicoJogadores:
 
     def _loop(self):
         try:
-            det = jogadores.criar_detector()
+            det = detector_players.criar_detector_players()   # ONNX Runtime GPU + FP16 (com fallback)
         except Exception as e:  # noqa: BLE001
             self.erro = str(e)
             self.modo = "SEM MODELO"
@@ -146,6 +159,8 @@ class ServicoJogadores:
             inicio = time.monotonic()
             try:
                 frame = captura.capturar()
+                det.new_players = self.new_players
+                det.orcamento_ms = max(8.0, 1000.0 / max(1.0, self.hz) * 0.85)
                 dets = det.detectar(frame)
                 self.rastreador.atualizar(dets)
                 self.erro = None
@@ -166,8 +181,16 @@ class ServicoJogadores:
 
 
 class App(tk.Tk):
+    GRUPOS = [("Informação", [("Stream mode", "olho")]),
+              ("Módulos", [("IA Prisão", "chip"), ("Puxe", "alvo")]),
+              ("Visuais", [("Players", "players")]),
+              ("Sistema", [("Status", "status")])]
+    ESTILOS = ["esqueleto", "caixa"]
+    SINCRONIAS = ["1x do monitor", "1/2 do monitor", "Adaptativo", "Livre"]   # mesma ordem de overlay_players.MODOS_VSYNC
+
     def __init__(self):
         super().__init__()
+        self.ic = icones.Icones()      # ícones SVG (sem tksvg o app abre igual, só sem ícones)
         self.overrideredirect(True)
         self.geometry(f"{W}x{H}+300+20")
         self.configure(bg=KEY)
@@ -175,6 +198,7 @@ class App(tk.Tk):
         self.attributes("-topmost", True)
         self.c = tk.Canvas(self, width=W, height=H, bg=KEY, highlightthickness=0)
         self.c.pack()
+        self.bgimg = self._fundo()
 
         self.ativo = False
         self.auto = None
@@ -183,24 +207,63 @@ class App(tk.Tk):
         self.puxe = puxe.Puxe()
         self.puxe_ativo = False
         self.det_hz = DET_HZ_PADRAO
+        self.puxe_hz = puxe.PUXE_HZ_PADRAO
         self.gpu_ov = None
+        self.svc_puxe = None
         self.estilo = "esqueleto"   # ou "caixa"
+        self.ov_players = None       # overlay OpenGL dos players (processo separado)
+        self.vsync_i = 0             # índice em overlay_players.MODOS_VSYNC
+        self.new_players = True      # NEW PLAYERS: detecção automática de player longe
+        self._f7_antes = False
         self._status = "Parado."
         self._f8_antes = False
         self._f9_antes = False
+        self.pg = 0
+        self.stream_ativo = False
+        self._y_antes = False
 
         self.frame = tk.Frame(self.c, bg=BG)
         self.build_conteudo(self.frame)
-        self.win = self.c.create_window(14, 60, anchor="nw", window=self.frame,
-                                        width=W-28, height=H-74)
+        self.win = self.c.create_window(SIDE + 1, TOP + 1, anchor="nw", window=self.frame,
+                                        width=W - SIDE - 2, height=H - TOP - FOOT - 1)
         self.draw()
+        self._sidebar()
         self.c.tag_bind("drag", "<ButtonPress-1>", self.start)
         self.c.tag_bind("drag", "<B1-Motion>", self.move)
         self.c.tag_bind("close", "<Button-1>", lambda e: self.fechar())
+        self.c.bind("<Button-1>", self._clique_lateral, add="+")
+        self.c.bind("<Motion>", self._mover_lateral)
+        self.bind("<Button-1>", Menu.fechar_todos, add="+")   # clicar fora fecha a lista suspensa
         self.protocol("WM_DELETE_WINDOW", self.fechar)
         self.overlay = None
+        self.ir(1)
         self.after(100, self.tick)
         self.after(100, self._loop_overlay)
+
+    # ---------- fundo: quase preto com brilho roxo nos cantos e cantos arredondados ----------
+    def _fundo(self):
+        try:
+            import base64
+            import cv2
+            import numpy as np
+            yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+            xx += 0.5
+            yy += 0.5
+            img = np.empty((H, W, 3), np.float32)
+            img[:] = (15, 16, 16)
+            roxo = np.array((140, 24, 230), np.float32)
+            for cx, cy, rx, ry, forca in ((0, 0, .45 * W, .40 * H, .30), (W, H, .40 * W, .45 * H, .24)):
+                d = np.sqrt(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2)
+                a = (forca * np.clip(1 - d / .7, 0, 1))[..., None]
+                img = img * (1 - a) + roxo * a
+            qx, qy = np.abs(xx - W / 2) - (W / 2 - R), np.abs(yy - H / 2) - (H / 2 - R)
+            sd = np.hypot(np.maximum(qx, 0), np.maximum(qy, 0)) + np.minimum(np.maximum(qx, qy), 0) - R
+            m = np.clip(0.5 - sd, 0, 1)[..., None]
+            img = img * m + 1.0 * (1 - m)                      # fora do canto = cor-chave (transparente)
+            ok, png = cv2.imencode(".png", np.clip(img, 0, 255).astype(np.uint8)[..., ::-1])
+            return tk.PhotoImage(data=base64.b64encode(png.tobytes())) if ok else None
+        except Exception:  # noqa: BLE001
+            return None
 
     # ---------- camada transparente com as caixas dos jogadores ----------
     def _criar_overlay(self):
@@ -222,11 +285,14 @@ class App(tk.Tk):
         except Exception:  # noqa: BLE001
             pass
         self.overlay, self.overlay_cv = ov, cv
+        if self.stream_ativo:
+            streammode.aplicar(streammode.hwnd_tk(ov), True)
 
     def _desenhar_caixas(self):
         # o círculo normalmente é da GPU (gpu_overlay); o tkinter só desenha se a GPU falhar
         circulo_tk = self.puxe_ativo and not (self.gpu_ov and self.gpu_ov.ok)
-        caixas = bool(self.jog_ativo and self.jog)
+        gl_ok = bool(self.ov_players and self.ov_players.ok)
+        caixas = bool(self.jog_ativo and self.jog) and not gl_ok   # com o overlay OpenGL ok, a GPU desenha
         if not (caixas or circulo_tk):
             if self.overlay:
                 self.overlay_cv.delete("cx")
@@ -273,125 +339,300 @@ class App(tk.Tk):
     def draw(self):
         c = self.c
         c.delete("chrome")
-        rrect(c, 0, 0, W, H, R, fill=BG, outline=PURPLE, width=2, tags="chrome")
-        rrect(c, 0, 0, W, 44, R, fill=PURPLE, outline=PURPLE, tags=("chrome", "drag"))
-        c.create_rectangle(0, 24, W, 44, fill=PURPLE, outline=PURPLE, tags=("chrome", "drag"))
-        c.create_text(W//2, 22, text="RP Auto", fill="white",
-                      font=("Segoe UI", 12, "bold"), tags=("chrome", "drag"))
-        c.create_text(W-24, 22, text="✕", fill="white",
-                      font=("Segoe UI", 12, "bold"), tags=("chrome", "close"))
+        if self.bgimg is not None:
+            c.create_image(0, 0, image=self.bgimg, anchor="nw", tags=("chrome", "drag"))
+        else:
+            rrect(c, 0, 0, W, H, R, fill=BG, outline=BG, tags=("chrome", "drag"))
+        rrect(c, 0, 0, W, H, R, fill="", outline="#262828", tags="chrome")
+        # rodapé (cantos de baixo arredondados)
+        c.create_rectangle(1, H - FOOT, W - 1, H - R, fill="#141616", outline="", tags="chrome")
+        rrect(c, 1, H - 2 * R, W - 1, H - 1, R, fill="#141616", outline="", tags="chrome")
+        c.create_text(W / 2, H - FOOT / 2 - 1, text="RP Auto [local] para Windows", fill="#4d5050",
+                      font=(FONTE, 8), tags="chrome")
+        # linhas de divisão
+        c.create_line(1, TOP, W - 1, TOP, fill=DV, tags="chrome")
+        c.create_line(SIDE, TOP, SIDE, H - FOOT, fill=DV, tags="chrome")
+        # logo: texto escuro com brilho roxo + lâminas
+        txt = "\u2009".join("RP AUTO")
+        for raio, cor in ((3, "#2a0e45"), (2, "#4a1580"), (1, "#7a22c8")):
+            for dx in (-raio, 0, raio):
+                for dy in (-raio, 0, raio):
+                    if dx or dy:
+                        c.create_text(22 + dx, 31 + dy, text=txt, anchor="w", fill=cor,
+                                      font=(FONTE, 15, "bold"), tags=("chrome", "drag"))
+        c.create_text(22, 31, text=txt, anchor="w", fill="#1c0b2c", font=(FONTE, 15, "bold"), tags=("chrome", "drag"))
+        c.create_image(70, 8, image=self.ic.marca(100, 39), anchor="nw", tags=("chrome", "drag"))
+        # topo: título da página, estado e fechar
+        self.titulo = c.create_text(SIDE + 24, TOP / 2, text="", anchor="w", fill="#6a6e6e", font=(FONTE, 11))
+        self.chip = c.create_text(W - 56, TOP / 2, text="Parado", anchor="e", fill="#4d5050", font=(FONTE, 9))
+        if self.ic.disponivel:
+            c.create_image(W - 28, TOP / 2, image=self.ic.icone("fechar", MUTED, 18), tags=("chrome", "close"))
+        else:
+            c.create_text(W - 28, TOP / 2, text="\u2715", fill=MUTED, font=(FONTE, 11), tags=("chrome", "close"))
         c.tag_raise(self.win)
+        c.tag_raise(self.titulo)
+        c.tag_raise(self.chip)
+
+    # ---------- menu lateral (coluna) ----------
+    def _sidebar(self):
+        c = self.c
+        self._itens, y = [], TOP + 14
+        for grupo, itens in self.GRUPOS:
+            c.create_text(26, y + 10, text=grupo, anchor="w", fill="#3b3e3e", font=(FONTE, 10, "bold"))
+            y += 32
+            for rotulo, icone in itens:
+                fundo = rrect(c, 14, y, SIDE - 14, y + 38, 10, fill="#141414", outline="", state="hidden")
+                brilho = c.create_line(15, y + 9, 15, y + 29, width=7, capstyle="round", fill="#3a0f5c", state="hidden")
+                barra = c.create_line(15, y + 9, 15, y + 29, width=3, capstyle="round", fill=ROXO, state="hidden")
+                ico = c.create_image(37, y + 19, image=self.ic.icone(icone, "#5d6161", 20))
+                txt = c.create_text(58, y + 19, text=rotulo, anchor="w", fill="#6a6e6e", font=(FONTE, 10))
+                self._itens.append(dict(y=y, fundo=fundo, barra=barra, brilho=brilho, ico=ico, txt=txt, icone=icone))
+                y += 44
+            y += 8
+
+    def _item_em(self, e):
+        if not (0 <= e.x < SIDE and TOP < e.y < H - FOOT):
+            return None
+        for i, it in enumerate(self._itens):
+            if it["y"] <= e.y <= it["y"] + 38:
+                return i
+        return None
+
+    def _clique_lateral(self, e):
+        i = self._item_em(e)
+        if i is not None:
+            self.ir(i)
+
+    def _mover_lateral(self, e):
+        self.c.configure(cursor="hand2" if self._item_em(e) is not None else "")
+
+    def ir(self, i):
+        """Mostra a página i e marca o item do menu."""
+        self.pg = i
+        self.paginas[i].tkraise()
+        for k, it in enumerate(self._itens):
+            sel = k == i
+            for chave in ("fundo", "barra", "brilho"):
+                self.c.itemconfigure(it[chave], state="normal" if sel else "hidden")
+            self.c.itemconfigure(it["txt"], fill="#e4e4e4" if sel else "#6a6e6e")
+            self.c.itemconfigure(it["ico"], image=self.ic.icone(it["icone"], ROXO if sel else "#5d6161", 20))
+        nomes = [r for _, its in self.GRUPOS for r, _ in its]
+        self.c.itemconfigure(self.titulo, text=nomes[i])
+
+    # ---------- páginas ----------
+    def _pagina(self, f):
+        p = tk.Frame(f, bg=BG, padx=14, pady=16)
+        p.place(x=0, y=0, relwidth=1, relheight=1)
+        p.columnconfigure((0, 1), weight=1, uniform="col")
+        self.paginas.append(p)
+        return p
+
+    @staticmethod
+    def _grade(card, linha, col, span=1, baixo=12):
+        card.grid(row=linha, column=col, rowspan=span, sticky="new" if span == 1 else "nsew",
+                  padx=(0, 7) if col == 0 else (7, 0), pady=(0, baixo))
 
     def build_conteudo(self, f):
-        f.columnconfigure(0, weight=1)
-        lbl(f, "Corrida contínua — 100% local", 13, True, PURPLE).grid(row=0, column=0, sticky="w")
-        lbl(f, f"Pula a cada {core.INTERVALO_PULO:g}s · desvia de parede · E no vermelho · F8",
-            9, color="#9a9aa5").grid(row=1, column=0, sticky="w", pady=(2, 0))
+        self.paginas = []
+        ic = lambda nome: self.ic.icone(nome, ROXO, 18)   # noqa: E731
 
-        self.fn, self.lbl_estado = self._card(f, 2, "IA PRISÃO RP", self.alternar)
-        self.fn_j, self.lbl_estado_j = self._card(f, 3, "VER PLAYERS", self.alternar_jogadores)
+        # --- 0 · Informação: Stream mode ---
+        p = self._pagina(f)
+        self.fn_s = Cartao(p, "Stream mode", ic("olho"), self.alternar_stream, ativo=False)
+        self.sw_s = self.fn_s.chave
+        self.fn_s.valor("Atalho", "Y")
+        self.fn_s.valor("Pra você", "visível")
+        self.fn_s.valor("Na live / vídeo", "invisível")
+        self.lbl_estado_s = self.fn_s.estado()
+        self._grade(self.fn_s, 0, 0)
 
-        self.fn_p, self.lbl_estado_p = self._card(f, 4, "PUXE TESTE", self.alternar_puxe)
+        # --- 1 · IA Prisão ---
+        p = self._pagina(f)
+        self.fn = Cartao(p, "IA Prisão RP", ic("chip"), self.alternar, ativo=False)
+        self.sw_ia = self.fn.chave
+        self.fn.valor("Atalho", "F8")
+        self.fn.valor("Pulo automático", f"{core.INTERVALO_PULO:g} s")
+        self.fn.valor("Desvio de parede", "automático")
+        self.lbl_estado = self.fn.estado()
+        self._grade(self.fn, 0, 0)
 
-        sl = tk.Frame(f, bg=BG)
-        sl.grid(row=5, column=0, sticky="ew", pady=(6, 0))
-        sl.columnconfigure(1, weight=1)
-        self.esc_raio = self._slider(sl, 0, "Círculo (px)", puxe.RAIO_MIN, puxe.RAIO_MAX, 1,
-                                     self.puxe.raio, lambda v: self.puxe.definir_raio(float(v)))
-        self.esc_forca = self._slider(sl, 1, "Força", puxe.FORCA_MIN, puxe.FORCA_MAX, 0.05,
-                                      self.puxe.forca, lambda v: setattr(self.puxe, "forca", float(v)))
-        self.esc_hz = self._slider(sl, 2, "Detecção (/s)", 10, 60, 5, self.det_hz, self._mudar_hz)
-        lbl(f, "F9 liga/desliga · PgUp/PgDn muda o círculo", 8, color="#6f6f7a").grid(
-            row=6, column=0, sticky="w")
+        # --- 1 · Puxe ---
+        p = self._pagina(f)
+        self.fn_p = Cartao(p, "Puxe teste", ic("alvo"), self.alternar_puxe, ativo=False)
+        self.sw_p = self.fn_p.chave
+        self.fn_p.valor("Atalho", "F9")
+        self.esc_raio = self.fn_p.deslizar("Círculo", puxe.RAIO_MIN, puxe.RAIO_MAX, 1, self.puxe.raio,
+                                           lambda v: self.puxe.definir_raio(float(v)), lambda v: f"{v:.0f} px")
+        self.esc_forca = self.fn_p.deslizar("Força", puxe.FORCA_MIN, puxe.FORCA_MAX, 0.05, self.puxe.forca,
+                                            lambda v: setattr(self.puxe, "forca", float(v)),
+                                            lambda v: f"{v:.2f}".replace(".", ","))
+        self.esc_phz = self.fn_p.deslizar("Frequência", 30, 144, 2, self.puxe_hz, self._mudar_phz,
+                                          lambda v: f"{v:.0f}/s")
+        self.fn_p.valor("Tamanho do círculo", "PgUp / PgDn")
+        self.lbl_estado_p = self.fn_p.estado()
+        self._grade(self.fn_p, 0, 0)
 
-        self.lbl_estilo = tk.Label(f, text="", bg=BG, fg=PURPLE, anchor="w", cursor="hand2",
-                                   font=("Segoe UI", 9, "bold"))
-        self.lbl_estilo.grid(row=7, column=0, sticky="w", pady=(6, 0))
-        self.lbl_estilo.bind("<Button-1>", lambda e: self.trocar_estilo())
-        self._atualiza_estilo()
+        # --- 2 · Players ---
+        p = self._pagina(f)
+        self.fn_j = Cartao(p, "Ver players", ic("players"), self.alternar_jogadores, ativo=False)
+        self.sw_j = self.fn_j.chave
+        self.chk_new = self.fn_j.marcar("New players", self.alternar_new)
+        self.lbl_alcance = self.fn_j.dica()
+        self.esc_hz = self.fn_j.deslizar("Detecções", 10, 60, 5, self.det_hz, self._mudar_hz, lambda v: f"{v:.0f}/s")
+        self.fn_j.menu("Estilo", ["Esqueleto", "Caixa"], 0, self._set_estilo)
+        self.fn_j.menu("Sincronia", self.SINCRONIAS, 0, self._set_vsync)
+        self.lbl_estado_j = self.fn_j.estado()
+        self._grade(self.fn_j, 0, 0, span=2)
+        m = Cartao(p, "Meu personagem", ic("calibrar"))
+        m.valor("Atalho", "F7")
+        m.botao("Calibrar", "Calibrar", self.calibrar_proprio)
+        m.botao("Limpar calibração", "Limpar", self.limpar_proprio)
+        self.lbl_calib = m.dica()
+        self._grade(m, 0, 1)
+        self._atualiza_new()
+        self._atualiza_calib()
 
-        lbl(f, "Status:").grid(row=8, column=0, sticky="w", pady=(8, 0))
-        self.status = tk.Text(f, height=5, wrap="word", bg=PANEL, fg=FG, relief="flat", bd=0,
-                              highlightthickness=1, highlightbackground="#2a2a33",
-                              font=("Consolas", 9), padx=6, pady=4)
-        self.status.grid(row=9, column=0, sticky="nsew")
+        # --- 3 · Status ---
+        p = self._pagina(f)
+        s = Cartao(p, "Sistema", ic("status"))
+        self.v_estado = s.valor("Estado", "Parado")
+        self.v_mod = s.valor("Módulos ligados", "0 de 3")
+        self.v_inf = s.valor("Inferência", "-")
+        self.v_det = s.valor("Detecção", "-")
+        self._grade(s, 0, 0)
+        lg = Cartao(p, "Log", ic("status"))
+        self.status = tk.Text(lg.corpo, height=12, width=10, wrap="word", bg="#0b0c0c", fg="#b9bcbc",
+                              relief="flat", bd=0, highlightthickness=1, highlightbackground=LN,
+                              font=("Consolas", 9), padx=8, pady=6)
+        self.status.pack(fill="both", expand=True, padx=10, pady=(2, 4))
         self.status.configure(state="disabled")
-        f.rowconfigure(9, weight=1)
+        self._grade(lg, 0, 1)
+
+    def _atualiza_painel(self):
+        """Chip do topo e página Status."""
+        n = int(self.ativo) + int(self.jog_ativo) + int(self.puxe_ativo)
+        self.c.itemconfigure(self.chip, text=(f"{n} ativo" + ("s" if n > 1 else "")) if n else "Parado",
+                             fill=ROXO if n else "#4d5050")
+        self.v_estado.configure(text="Ativo" if n else "Parado")
+        self.v_mod.configure(text=f"{n} de 3")
+        self.v_inf.configure(text=self.jog.modo if self.jog else "-")
+        self.v_det.configure(text=f"{self.jog.fps:.0f}/s" if self.jog else "-")
+
+    def _mudar_phz(self, v):
+        self.puxe_hz = float(v)
+        if self.svc_puxe:
+            self.svc_puxe.hz = self.puxe_hz
 
     def _mudar_hz(self, v):
         self.det_hz = float(v)
         if self.jog:
             self.jog.hz = self.det_hz
 
-    def _slider(self, parent, linha, titulo, de, ate, passo, inicial, comando):
-        lbl(parent, titulo, 9, color="#9a9aa5").grid(row=linha, column=0, sticky="w")
-        s = tk.Scale(parent, from_=de, to=ate, resolution=passo, orient="horizontal", showvalue=True,
-                     bg=BG, fg=FG, troughcolor=PANEL, highlightthickness=0, bd=0,
-                     activebackground=PURPLE, length=200, command=comando)
-        s.set(inicial)
-        s.grid(row=linha, column=1, sticky="ew", padx=(8, 0))
-        return s
+    def _pintar(self, card, est, sw, ativo, texto=None):
+        card.definir(ativo)
+        est.configure(text=texto or ("Ativada" if ativo else "Desativada"), fg=PURPLE if ativo else TXT_OFF)
 
-    def _card(self, f, linha, titulo, comando):
-        card = tk.Frame(f, bg=PANEL, highlightthickness=2, highlightbackground="#2a2a33")
-        card.grid(row=linha, column=0, sticky="ew", pady=(10, 0))
-        inner = tk.Frame(card, bg=PANEL)
-        inner.pack(fill="x", padx=16, pady=8)
-        t = lbl(inner, titulo, 13, True, "white")
-        t.pack(anchor="w")
-        est = lbl(inner, "DESATIVADA", 9, True, "#80808c")
-        est.pack(anchor="w")
-        for w_ in (card, inner, t, est):
-            w_.configure(bg=PANEL)
-            w_.bind("<Button-1>", lambda e, c=comando: c())
-        return card, est
+    def _atualiza_new(self):
+        self.chk_new.set(self.new_players)
+        self.lbl_alcance.configure(text="Automático: tela inteira, recortes e zoom" if self.new_players
+                                   else "Desligado: só a tela inteira")
 
-    def _atualiza_estilo(self):
-        nome = "ESQUELETO (palitos)" if self.estilo == "esqueleto" else "CAIXA"
-        self.lbl_estilo.configure(text=f"Estilo dos players: {nome}  — clique para trocar")
+    def _atualiza_calib(self):
+        p = jogadores.PROPRIO
+        if p.calibrando:
+            est = "Calibrando... fique parado, sem ninguém por perto."
+        elif p.calib_msg.startswith("falhou"):
+            est = p.calib_msg
+        elif p.calibrado:
+            est = "Calibrado. Limpar volta ao automático."
+        else:
+            est = "Automático. Clique em Calibrar ou aperte F7."
+        self.lbl_calib.configure(text=est[:92])
 
-    def trocar_estilo(self):
-        self.estilo = "caixa" if self.estilo == "esqueleto" else "esqueleto"
-        self._atualiza_estilo()
+    def calibrar_proprio(self):
+        jogadores.PROPRIO.calibrar()
+        self._atualiza_calib()
+
+    def limpar_proprio(self):
+        jogadores.PROPRIO.limpar_calibracao()
+        self._atualiza_calib()
+
+    def alternar_new(self):
+        self.new_players = not self.new_players
+        self._atualiza_new()
+        if self.jog:
+            self.jog.new_players = self.new_players
+
+    def alternar_stream(self):
+        self.stream_ativo = not self.stream_ativo
+        on = self.stream_ativo
+        streammode.ATIVO = on
+        ok = streammode.aplicar(streammode.hwnd_tk(self), on)
+        if self.overlay is not None:
+            ok = streammode.aplicar(streammode.hwnd_tk(self.overlay), on) and ok
+        if on and not ok:   # Windows antigo: não deixa o app achar que está escondido
+            self.stream_ativo = streammode.ATIVO = False
+            streammode.aplicar(streammode.hwnd_tk(self), False)
+            self._pintar(self.fn_s, self.lbl_estado_s, self.sw_s, False,
+                         "Não suportado: precisa do Windows 10 versão 2004 ou mais novo")
+            self.lbl_estado_s.configure(fg=ERRO)
+            return
+        if self.ov_players:
+            self.ov_players.definir_stream(on)
+        self._pintar(self.fn_s, self.lbl_estado_s, self.sw_s, on,
+                     "Ativado · app e overlays escondidos da live e da gravação" if on else None)
+
+    def _set_estilo(self, i):
+        self.estilo = self.ESTILOS[i]
+
+    def _set_vsync(self, i):
+        self.vsync_i = i
+        if self.ov_players:
+            self.ov_players.definir_vsync(overlay_players.MODOS_VSYNC[i][0])
 
     def _atualiza_servico(self):
-        """A detecção roda enquanto VER PLAYERS ou PUXE TESTE estiverem ligados."""
-        precisa = self.jog_ativo or self.puxe_ativo
-        if precisa and self.jog is None:
-            self.jog = ServicoJogadores(self.puxe.processar)
+        """A detecção de tela inteira roda só com VER PLAYERS ligado (o puxe tem loop próprio)."""
+        if self.jog_ativo and self.jog is None:
+            self.jog = ServicoJogadores()
             self.jog.hz = self.det_hz
+            self.jog.new_players = self.new_players
             self.jog.iniciar()
-        elif not precisa and self.jog is not None:
+            self.ov_players = overlay_players.OverlayPlayers(
+                self.jog, lambda: self.estilo, overlay_players.MODOS_VSYNC[self.vsync_i][0])
+            self.ov_players.definir_stream(self.stream_ativo)
+            self.ov_players.iniciar()
+        elif not self.jog_ativo and self.jog is not None:
+            if self.ov_players:
+                self.ov_players.parar()
+                self.ov_players = None
             self.jog.parar()
             self.jog = None
 
     def alternar_jogadores(self):
-        if not self.jog_ativo:
-            self.jog_ativo = True
-            self.fn_j.configure(highlightbackground=PURPLE)
-            self.lbl_estado_j.configure(text="ATIVADA", fg=PURPLE)
-        else:
-            self.jog_ativo = False
-            self.fn_j.configure(highlightbackground="#2a2a33")
-            self.lbl_estado_j.configure(text="DESATIVADA", fg="#80808c")
+        self.jog_ativo = not self.jog_ativo
+        self._pintar(self.fn_j, self.lbl_estado_j, self.sw_j, self.jog_ativo)
         self._atualiza_servico()
 
     def alternar_puxe(self):
         if not self.puxe_ativo:
             self.puxe_ativo = True
             self.puxe.ativo = True
-            self.fn_p.configure(highlightbackground=PURPLE)
-            self.lbl_estado_p.configure(text="ATIVADA", fg=PURPLE)
+            self._pintar(self.fn_p, self.lbl_estado_p, self.sw_p, True)
             self.gpu_ov = gpu_overlay.OverlayGPU(self.puxe)
             self.gpu_ov.iniciar()
+            self.svc_puxe = puxe.ServicoPuxe(self.puxe)
+            self.svc_puxe.hz = self.puxe_hz
+            self.svc_puxe.iniciar()
         else:
             self.puxe_ativo = False
             self.puxe.desligar()
-            self.fn_p.configure(highlightbackground="#2a2a33")
-            self.lbl_estado_p.configure(text="DESATIVADA", fg="#80808c")
+            self._pintar(self.fn_p, self.lbl_estado_p, self.sw_p, False)
             if self.gpu_ov:
                 self.gpu_ov.parar()
                 self.gpu_ov = None
+            if self.svc_puxe:
+                self.svc_puxe.parar()
+                self.svc_puxe = None
         self._atualiza_servico()
 
     # a thread só escreve a string; a UI lê no tick (tkinter não é thread-safe)
@@ -417,6 +658,14 @@ class App(tk.Tk):
             if f9 and not self._f9_antes:
                 self.alternar_puxe()
             self._f9_antes = f9
+            f7 = bool(u.GetAsyncKeyState(VK_F7) & 0x8000)
+            if f7 and not self._f7_antes:
+                self.calibrar_proprio()
+            self._f7_antes = f7
+            y = bool(u.GetAsyncKeyState(VK_Y) & 0x8000)
+            if y and not self._y_antes:
+                self.alternar_stream()
+            self._y_antes = y
             if self.puxe_ativo:   # segurar PgUp/PgDn muda o círculo
                 if u.GetAsyncKeyState(VK_PGUP) & 0x8000:
                     self.puxe.definir_raio(self.puxe.raio + PASSO_TECLA_RAIO)
@@ -427,46 +676,63 @@ class App(tk.Tk):
         except Exception:  # noqa: BLE001
             pass
         if self.puxe_ativo:
-            ov = self.gpu_ov
+            ov, sv = self.gpu_ov, self.svc_puxe
             if ov is None or ov.ok is None:
                 render = "iniciando..."
             elif ov.ok:
                 render = "GPU" + (f" ({ov.placa})" if ov.placa else "")
             else:
                 render = "CPU (GPU falhou)"
-            alvo = "TRAVADO" if self.puxe.tem_alvo else "sem alvo"
-            self.lbl_estado_p.configure(
-                text=f"ATIVADA — círculo {self.puxe.raio:.0f}px · {alvo} · {render}"[:90], fg=PURPLE)
+            if sv is not None and sv.erro:
+                self.lbl_estado_p.configure(text=f"Erro · {sv.erro[:85]}", fg=ERRO)
+            else:
+                alvo = "TRAVADO" if self.puxe.tem_alvo else "sem alvo"
+                lat = f"{self.puxe.lat_ms:.0f}ms · {sv.hz_real:.0f}/s" if sv else ""
+                self.lbl_estado_p.configure(
+                    text=f"Ativada · {self.puxe.raio:.0f}px · {alvo} · {lat} · {render}"[:100], fg=PURPLE)
             if ov is not None and ov.ok is False and ov.erro and not self.ativo:
                 self.set_status(f"overlay GPU indisponível (usando CPU): {ov.erro[:160]}")
         if self.jog_ativo and self.jog:
             if self.jog.erro:
-                self.lbl_estado_j.configure(text=f"ERRO — {self.jog.erro[:90]}", fg="#ff5c5c")
+                self.lbl_estado_j.configure(text=f"Erro · {self.jog.erro[:90]}", fg=ERRO)
             else:
+                ov = self.ov_players
+                if ov is None or ov.ok is None:
+                    desenho = "overlay: iniciando..."
+                elif ov.ok:
+                    desenho = f"overlay GPU (OpenGL) {ov.fps:.0f}/s no monitor de {ov.hz_monitor} Hz"
+                else:
+                    desenho = "overlay: CPU (OpenGL falhou)"
                 self.lbl_estado_j.configure(
-                    text=f"ATIVADA — {len(self.jog.pessoas())} jogador(es) · {self.jog.fps:.0f} det/s · {self.jog.modo}",
-                    fg=PURPLE)
+                    text=f"Ativada · {len(self.jog.pessoas())} jogador(es) · {self.jog.fps:.0f} det/s · "
+                         f"new players {'ON' if self.new_players else 'OFF'}\n"
+                         f"{self.jog.modo} · {desenho}"[:200],
+                    justify="left", fg=PURPLE)
+        self._atualiza_calib()
+        self._atualiza_painel()
         self.after(70, self.tick)
 
     def alternar(self):
         if not self.ativo:
             self.ativo = True
-            self.fn.configure(highlightbackground=PURPLE)
-            self.lbl_estado.configure(text="ATIVADA", fg=PURPLE)
+            self._pintar(self.fn, self.lbl_estado, self.sw_ia, True)
             self.auto = Automacao(self.set_status)
             self.auto.iniciar()
         else:
             self.ativo = False
-            self.fn.configure(highlightbackground="#2a2a33")
-            self.lbl_estado.configure(text="DESATIVADA", fg="#80808c")
+            self._pintar(self.fn, self.lbl_estado, self.sw_ia, False)
             if self.auto:
                 self.auto.parar()
             self.set_status("Parado.")
 
     def fechar(self):
         self.puxe.desligar()
+        if self.svc_puxe:
+            self.svc_puxe.parar()
         if self.gpu_ov:
             self.gpu_ov.parar()
+        if self.ov_players:
+            self.ov_players.parar()
         if self.jog:
             self.jog.parar()
         if self.auto:
@@ -482,4 +748,5 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()   # o overlay OpenGL dos players roda em outro processo (necessário no .exe)
     App().mainloop()

@@ -80,7 +80,8 @@ def separar_proprio(blobs):
 # =====================================================================
 #  POSE (YOLOv8-pose) na GPU: ONNX Runtime + DirectML -> OpenCV OpenCL -> CPU
 # =====================================================================
-NOME_MODELO = "yolov8n-pose.onnx"
+NOME_MODELO = "yolov8n-pose.onnx"            # 640: tela inteira (VER PLAYERS)
+NOME_MODELO_PEQUENO = "yolov8n-pose-320.onnx"   # 320: recorte do círculo (PUXE TESTE, bem mais rápido)
 TAM_ENTRADA = 640            # só vale se o modelo não informar o tamanho dele
 CONFIANCA_MIN = 0.55
 NMS_LIMIAR = 0.45
@@ -88,6 +89,11 @@ KP_CONF_MIN = 0.35
 PONTOS_MIN = 8               # a pessoa precisa ter pelo menos 8 pontos do corpo visíveis (filtra falso positivo)
 ALTURA_MIN_POSE = 0.04       # altura mínima da caixa (fração da tela)
 PROP_MIN_POSE = 0.55         # altura/largura mínima da caixa
+
+# --- modo VER PLAYERS (player longe / baixa qualidade): exigências por tamanho da pessoa ---
+CONFIANCA_LONGE = 0.28       # piso de confiança lido do modelo (o filtro por tamanho decide depois)
+KP_CONF_LONGE = 0.25         # ponto do corpo aceito (longe, o modelo tem menos certeza de cada ponto)
+ALTURA_MIN_LONGE = 0.012     # 1,2% da altura da tela (antes 4%)
 
 # cor do desenho do overlay (a mesma do app) -> apagada do quadro antes de detectar
 COR_OVERLAY_RGB = (0, 255, 85)
@@ -98,7 +104,7 @@ OSSOS = [(5, 7), (7, 9), (6, 8), (8, 10), (5, 6), (5, 11), (6, 12), (11, 12),
          (11, 13), (13, 15), (12, 14), (14, 16), (0, 1), (0, 2), (1, 3), (2, 4)]
 
 
-def achar_modelo():
+def achar_modelo(nome=NOME_MODELO):
     pastas = []
     if getattr(sys, "_MEIPASS", None):
         pastas.append(sys._MEIPASS)
@@ -106,7 +112,7 @@ def achar_modelo():
         pastas.append(os.path.dirname(sys.executable))
     pastas += [os.getcwd(), os.path.dirname(os.path.abspath(__file__))]
     for p in pastas:
-        f = os.path.join(p, NOME_MODELO)
+        f = os.path.join(p, nome)
         if os.path.isfile(f):
             return f
     return None
@@ -114,9 +120,10 @@ def achar_modelo():
 
 def interpretar_pose(saida, largura, altura, tam=TAM_ENTRADA, conf_min=CONFIANCA_MIN):
     """Saída YOLOv8-pose (1, 56, N) -> [(x1,y1,x2,y2,conf,kps(17,3))] em frações da imagem original."""
-    a = np.squeeze(saida)
-    if a.ndim != 2:
+    a = np.asarray(saida)
+    if a.ndim < 2:
         return []
+    a = a.reshape(a.shape[-2], a.shape[-1])       # (56, N) ou (N, 56), mesmo com N = 1
     if a.shape[0] == 56 and a.shape[1] != 56:
         a = a.T                                   # (N, 56)
     a = a[a[:, 4] >= conf_min]
@@ -139,17 +146,37 @@ def interpretar_pose(saida, largura, altura, tam=TAM_ENTRADA, conf_min=CONFIANCA
     return saida_l
 
 
-def plausivel(det):
-    """Descarta o que não parece gente: poucos pontos do corpo, muito pequeno ou muito 'achatado'."""
-    x1, y1, x2, y2, _, kps = det
+def exigencias_por_tamanho(bh):
+    """(confiança mínima, pontos mínimos, pequeno?) conforme a altura da pessoa (fração da tela).
+    Perto: rígido (evita fantasma). Longe: aceita menos pontos e menos confiança."""
+    if bh >= 0.16:
+        return 0.50, 8, False
+    if bh >= 0.08:
+        return 0.38, 6, False
+    return 0.30, 4, True
+
+
+def plausivel(det, relax=False):
+    """Descarta o que não parece gente. relax=True (VER PLAYERS) afrouxa conforme o tamanho."""
+    x1, y1, x2, y2, conf, kps = det
     bh, bw = y2 - y1, x2 - x1
-    if bh < ALTURA_MIN_POSE or bw <= 0 or bh / bw < PROP_MIN_POSE:
-        return False
-    if kps is not None:
-        ok = kps[:, 2] >= KP_CONF_MIN
-        if int(ok.sum()) < PONTOS_MIN:
+    if relax:
+        if bh < ALTURA_MIN_LONGE or bw <= 0 or bh / bw < PROP_MIN_POSE:
             return False
-        if not ok[0:5].any() or not ok[5:7].any():      # precisa de cabeça E ombro
+        c_min, n_min, pequeno = exigencias_por_tamanho(bh)
+        if conf < c_min:
+            return False
+        kmin = KP_CONF_LONGE
+    else:
+        if bh < ALTURA_MIN_POSE or bw <= 0 or bh / bw < PROP_MIN_POSE:
+            return False
+        n_min, pequeno, kmin = PONTOS_MIN, False, KP_CONF_MIN
+    if kps is not None:
+        ok = kps[:, 2] >= kmin
+        if int(ok.sum()) < n_min:
+            return False
+        cab, omb = ok[0:5].any(), ok[5:7].any()
+        if not (cab or omb) if pequeno else not (cab and omb):   # perto: cabeça E ombro; longe: um dos dois
             return False
         # esqueleto "solto" (pontos muito fora da caixa) = detecção torta/fantasma
         mx, my = 0.15 * bw + 0.01, 0.15 * bh + 0.01
@@ -176,53 +203,147 @@ def apagar_overlay(bgra, bgr_pequeno):
 
 # =====================================================================
 #  Filtro do SEU personagem (câmera em 3ª pessoa: ele fica embaixo, no meio-esquerda)
+#
+#  Antes: só excluía o boneco no quadro em que ele aparecia "perfeito" (encostado na base).
+#  Agora o filtro TEM MEMÓRIA: aprende onde você fica na tela (média móvel) e continua
+#  excluindo mesmo quando a detecção do seu boneco vem torta (agachado, pulando, cortada).
+#  E dá pra CALIBRAR (botão/F7): fica parado sem ninguém por perto e a posição vira fixa.
 # =====================================================================
-PROPRIO_BASE_POSE = 0.80          # caixa que encosta embaixo da tela = é você
-PROPRIO_X_POSE = (0.08, 0.75)
-PROPRIO_ALTURA_MIN = 0.18
-PROPRIO_ZONA = (0.12, 0.62, 0.75, 1.0)   # centro de caixa aqui dentro = seu corpo/arma, nunca é alvo
-PROPRIO_MARGEM = (0.08, 0.10, 0.04)   # quanto aumentar a caixa do seu boneco: laterais, topo, base (braço/arma)
-PROPRIO_COBERTURA = 0.60          # detecção com 60%+ da área dentro do seu corpo = fantasma
+PROPRIO_BASE_POSE = 0.74          # caixa que chega perto da base da tela = é você
+PROPRIO_X_POSE = (0.05, 0.80)
+PROPRIO_ALTURA_MIN = 0.16
+PROPRIO_ZONA = (0.12, 0.62, 0.75, 1.0)   # sem aprendizado/calibração: centro de caixa aqui = seu corpo, nunca é alvo
+PROPRIO_MARGEM = (0.08, 0.10, 0.04)      # aumento da caixa aprendida: laterais, topo, base (braço/arma)
+PROPRIO_MARGEM_CALIB = (0.16, 0.14, 0.08)
+PROPRIO_COBERTURA = 0.55          # detecção com 55%+ da área dentro do seu corpo = fantasma
+PROPRIO_PONTOS_DENTRO = 0.60      # ...ou 60%+ dos pontos do esqueleto dentro dele
+AUTO_VALIDADE = 5.0               # s: quanto tempo a posição aprendida vale sem ver você de novo
+CALIB_SEGUNDOS = 2.0
+CALIB_AMOSTRAS_MIN = 6
+
+
+def _expandir(b, m):
+    w, h = b[2] - b[0], b[3] - b[1]
+    return (b[0] - m[0] * w, b[1] - m[1] * h, b[2] + m[0] * w, b[3] + m[2] * h)
+
+
+class Proprio:
+    """Estado compartilhado (VER PLAYERS e PUXE usam o mesmo, é o mesmo personagem)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.auto = None            # caixa aprendida (média móvel)
+        self.t_auto = 0.0
+        self.manual = None          # caixa da calibração (fixa)
+        self._calib_ate = 0.0
+        self._amostras = []
+        self.calib_msg = ""
+
+    @staticmethod
+    def _forte(d):
+        cx = (d[0] + d[2]) / 2
+        return (d[3] >= PROPRIO_BASE_POSE and PROPRIO_X_POSE[0] <= cx <= PROPRIO_X_POSE[1]
+                and (d[3] - d[1]) >= PROPRIO_ALTURA_MIN)
+
+    @property
+    def calibrando(self):
+        return time.monotonic() < self._calib_ate
+
+    def calibrar(self, segundos=CALIB_SEGUNDOS):
+        with self._lock:
+            self._amostras = []
+            self._calib_ate = time.monotonic() + segundos
+            self.calib_msg = "calibrando..."
+
+    def limpar_calibracao(self):
+        with self._lock:
+            self.manual, self.auto, self.calib_msg = None, None, ""
+
+    @property
+    def calibrado(self):
+        return self.manual is not None
+
+    def _fim_calibracao(self):
+        if len(self._amostras) >= CALIB_AMOSTRAS_MIN:
+            self.manual = tuple(float(v) for v in np.median(np.array(self._amostras), axis=0))
+            self.calib_msg = "calibrado"
+        else:
+            self.calib_msg = "falhou: não vi seu personagem (fique parado, sem ninguém por perto)"
+        self._amostras = []
+        self._calib_ate = 0.0
+
+    def filtrar(self, dets, t=None):
+        """dets = [(x1,y1,x2,y2,conf,kps)] em frações da tela -> sem você e sem fantasmas colados em você."""
+        t = time.monotonic() if t is None else t
+        with self._lock:
+            donos = [d for d in dets if self._forte(d)]
+            if self._calib_ate:
+                if t < self._calib_ate:
+                    cand = [d for d in dets if 0.05 <= (d[0] + d[2]) / 2 <= 0.85 and (d[1] + d[3]) / 2 >= 0.40]
+                    if cand:
+                        m = max(cand, key=lambda d: (d[2] - d[0]) * (d[3] - d[1]))
+                        self._amostras.append(m[:4])
+                        if not any(m is o for o in donos):
+                            donos.append(m)
+                else:
+                    self._fim_calibracao()
+            if donos:
+                m = max(donos, key=lambda d: (d[2] - d[0]) * (d[3] - d[1]))
+                caixa = np.array(m[:4], np.float64)
+                if self.auto is None or t - self.t_auto > AUTO_VALIDADE:
+                    self.auto = tuple(caixa)
+                else:
+                    self.auto = tuple(0.7 * np.array(self.auto) + 0.3 * caixa)
+                self.t_auto = t
+            zonas = [_expandir(tuple(d[:4]), PROPRIO_MARGEM) for d in donos]
+            if self.manual is not None:
+                zonas.append(_expandir(self.manual, PROPRIO_MARGEM_CALIB))
+            elif self.auto is not None and t - self.t_auto <= AUTO_VALIDADE:
+                zonas.append(_expandir(self.auto, PROPRIO_MARGEM))
+            usar_zona_fixa = self.manual is None
+        zx1, zy1, zx2, zy2 = PROPRIO_ZONA
+        saida = []
+        for d in dets:
+            if any(d is o for o in donos):
+                continue
+            cx, cy = (d[0] + d[2]) / 2, (d[1] + d[3]) / 2
+            if usar_zona_fixa and zx1 <= cx <= zx2 and zy1 <= cy <= zy2:
+                continue
+            area = max(1e-9, (d[2] - d[0]) * (d[3] - d[1]))
+            kps = d[5]
+            ok = None if kps is None else kps[:, 2] >= KP_CONF_LONGE
+            dentro = False
+            for z in zonas:
+                if z[0] <= cx <= z[2] and z[1] <= cy <= z[3]:
+                    dentro = True
+                    break
+                iw, ih = min(d[2], z[2]) - max(d[0], z[0]), min(d[3], z[3]) - max(d[1], z[1])
+                if iw > 0 and ih > 0 and iw * ih / area >= PROPRIO_COBERTURA:
+                    dentro = True
+                    break
+                if ok is not None and ok.sum() >= 4:
+                    px, py = kps[ok, 0], kps[ok, 1]
+                    em = (px >= z[0]) & (px <= z[2]) & (py >= z[1]) & (py <= z[3])
+                    if em.mean() >= PROPRIO_PONTOS_DENTRO:
+                        dentro = True
+                        break
+            if not dentro:
+                saida.append(d)
+        return saida
+
+
+PROPRIO = Proprio()
 
 
 def filtrar_proprio(dets):
-    """Tira o seu personagem e qualquer 'fantasma' colado nele. dets = [(x1,y1,x2,y2,conf,kps)].
-    Inimigo logo atrás de você na linha da mira continua valendo (só cai o que está DENTRO do seu corpo)."""
-    donos = []
-    for d in dets:
-        cx = (d[0] + d[2]) / 2
-        if d[3] >= PROPRIO_BASE_POSE and PROPRIO_X_POSE[0] <= cx <= PROPRIO_X_POSE[1] \
-                and (d[3] - d[1]) >= PROPRIO_ALTURA_MIN:
-            donos.append(d)
-    zonas = []
-    ml, mt, mb = PROPRIO_MARGEM
-    for o in donos:
-        w, h = o[2] - o[0], o[3] - o[1]
-        zonas.append((o[0] - ml * w, o[1] - mt * h, o[2] + ml * w, o[3] + mb * h))
-    zx1, zy1, zx2, zy2 = PROPRIO_ZONA
-    saida = []
-    for d in dets:
-        if any(d is o for o in donos):
-            continue
-        cx, cy = (d[0] + d[2]) / 2, (d[1] + d[3]) / 2
-        if zx1 <= cx <= zx2 and zy1 <= cy <= zy2:
-            continue
-        area = max(1e-9, (d[2] - d[0]) * (d[3] - d[1]))
-        dentro = False
-        for z in zonas:
-            if z[0] <= cx <= z[2] and z[1] <= cy <= z[3]:
-                dentro = True
-                break
-            iw, ih = min(d[2], z[2]) - max(d[0], z[0]), min(d[3], z[3]) - max(d[1], z[1])
-            if iw > 0 and ih > 0 and iw * ih / area >= PROPRIO_COBERTURA:
-                dentro = True
-                break
-        if not dentro:
-            saida.append(d)
-    return saida
+    """Tira o seu personagem e qualquer 'fantasma' colado nele (mantém inimigo fora do seu corpo)."""
+    return PROPRIO.filtrar(dets)
 
 
 class DetectorPose:
+    relax = False                # True (VER PLAYERS): filtro por tamanho, aceita player longe
+    conf_min = CONFIANCA_MIN
+
     def __init__(self, caminho):
         self.tam = TAM_ENTRADA
         self.sess = self.net = None
@@ -238,7 +359,7 @@ class DetectorPose:
             except Exception as e2:  # noqa: BLE001
                 erros.append(f"opencv: {e2}")
                 raise RuntimeError(" | ".join(erros))
-        self.modo = f"esqueleto/pose ({self.rotulo})"
+        self.modo = f"esqueleto/pose {self.tam}px ({self.rotulo})"
 
     # ---- ONNX Runtime (DirectML = GPU de qualquer marca no Windows) ----
     def _abrir_ort(self, caminho):
@@ -301,28 +422,53 @@ class DetectorPose:
         self.net.setInput(blob)
         return self.net.forward()
 
-    def detectar(self, bgra):
+    def detectar_bruto(self, bgra, conf_min=None, realce=False):
+        """Roda o modelo numa imagem BGRA e devolve as detecções SEM filtro, em frações DELA.
+        realce=True: afia um pouco a imagem (recortes ampliados de player longe/borrado)."""
+        conf_min = self.conf_min if conf_min is None else conf_min
         h, w = bgra.shape[:2]
         t = self.tam
         esc = min(t / w, t / h)
         nw, nh = max(1, round(w * esc)), max(1, round(h * esc))
         px, py = (t - nw) // 2, (t - nh) // 2
-        pequeno = cv2.resize(bgra, (nw, nh), interpolation=cv2.INTER_AREA)
+        pequeno = cv2.resize(bgra, (nw, nh), interpolation=cv2.INTER_AREA if esc < 1 else cv2.INTER_CUBIC)
         bgr = cv2.cvtColor(pequeno, cv2.COLOR_BGRA2BGR)
+        if realce:
+            bgr = cv2.addWeighted(bgr, 1.5, cv2.GaussianBlur(bgr, (0, 0), 1.2), -0.5, 0)
         bgr = apagar_overlay(bgra, bgr)
         tela = np.full((t, t, 3), 114, np.uint8)
         tela[py:py + nh, px:px + nw] = bgr
         blob = cv2.dnn.blobFromImage(tela, 1 / 255.0, (t, t), swapRB=True)
-        pessoas = [d for d in interpretar_pose(self._inferir(blob), w, h, tam=t) if plausivel(d)]
-        return filtrar_proprio(pessoas)
+        return interpretar_pose(self._inferir(blob), w, h, tam=t, conf_min=conf_min)
+
+    def detectar(self, bgra, regiao=None, tela=None):
+        """regiao=(esq, topo, larg, alt) em pixels + tela=(W, H): `bgra` é só um recorte da tela;
+        o resultado volta em frações da TELA INTEIRA (o filtro do seu personagem precisa disso)."""
+        dets = self.detectar_bruto(bgra)
+        if regiao is not None:
+            dets = [para_tela(d, regiao, tela) for d in dets]
+        return filtrar_proprio([d for d in dets if plausivel(d, self.relax)])
 
 
-def criar_detector():
-    """Devolve o detector de pose. Se não der, levanta erro com o MOTIVO (não desenha chute)."""
-    caminho = achar_modelo()
-    if not caminho:
-        raise RuntimeError(f"arquivo {NOME_MODELO} não encontrado (o build do GitHub não gerou o modelo)")
-    return DetectorPose(caminho)
+def para_tela(det, regiao, tela):
+    """Detecção em frações do recorte -> frações da tela inteira."""
+    l, t, cw, ch = regiao
+    W, H = tela
+    x1, y1, x2, y2, conf, kps = det
+    if kps is not None:
+        kps = kps.copy()
+        kps[:, 0] = (l + kps[:, 0] * cw) / W
+        kps[:, 1] = (t + kps[:, 1] * ch) / H
+    return ((l + x1 * cw) / W, (t + y1 * ch) / H, (l + x2 * cw) / W, (t + y2 * ch) / H, conf, kps)
+
+
+def criar_detector(nomes=(NOME_MODELO,)):
+    """Devolve o detector de pose do primeiro modelo que existir. Sem nenhum, levanta erro com o MOTIVO."""
+    for nome in nomes:
+        caminho = achar_modelo(nome)
+        if caminho:
+            return DetectorPose(caminho)
+    raise RuntimeError(f"arquivo {nomes[0]} não encontrado (o build do GitHub não gerou o modelo)")
 
 
 # =====================================================================

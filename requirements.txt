@@ -2,9 +2,13 @@ mss
 numpy
 opencv-python-headless
 pydirectinput
+# IA na GPU: onnxruntime-directml (qualquer placa no Windows) OU onnxruntime-gpu (NVIDIA/CUDA, precisa de CUDA+cuDNN
+# instalados). Só um dos dois. O app usa CUDA se existir, senão DirectML, senão CPU.
 onnxruntime-directml
 comtypes
 glfw
 PyOpenGL
 # captura pela GPU (instalar sem dependências, pra não puxar outro opencv):
 #   pip install dxcam --no-deps
+# icones SVG da interface (opcional: sem isso o app abre sem icones)
+tksvg
