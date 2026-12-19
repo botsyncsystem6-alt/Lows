@@ -44,6 +44,7 @@ SIDE, TOP, FOOT = 200, 60, 24      # largura do menu lateral · altura do topo �
 VK_F8 = 0x77
 VK_F9, VK_PGUP, VK_PGDN = 0x78, 0x21, 0x22
 VK_Y = 0x59    # Y liga/desliga o STREAM MODE (some da live/gravação)
+VK_PAINEL = 0x4D   # M esconde/mostra o painel (os módulos continuam rodando). Outra tecla: troque aqui (código VK)
 VK_F7 = 0x76   # F7: marca o seu personagem (calibração do filtro "não me ver")   # F9 liga/desliga o puxe · PgUp/PgDn aumenta/diminui o círculo
 PASSO_TECLA_RAIO = 6
 DET_HZ_PADRAO = 30   # detecções por segundo do VER PLAYERS (menos = placa de vídeo mais folgada)
@@ -221,6 +222,8 @@ class App(tk.Tk):
         self.pg = 0
         self.stream_ativo = False
         self._y_antes = False
+        self._m_antes = False
+        self.painel_visivel = True
 
         self.frame = tk.Frame(self.c, bg=BG)
         self.build_conteudo(self.frame)
@@ -343,15 +346,16 @@ class App(tk.Tk):
             c.create_image(0, 0, image=self.bgimg, anchor="nw", tags=("chrome", "drag"))
         else:
             rrect(c, 0, 0, W, H, R, fill=BG, outline=BG, tags=("chrome", "drag"))
-        rrect(c, 0, 0, W, H, R, fill="", outline="#262828", tags="chrome")
+        # o contorno (polígono sem preenchimento) fica POR CIMA do fundo e engole o clique: precisa ser "drag" também
+        rrect(c, 0, 0, W, H, R, fill="", outline="#262828", tags=("chrome", "drag"))
         # rodapé (cantos de baixo arredondados)
-        c.create_rectangle(1, H - FOOT, W - 1, H - R, fill="#141616", outline="", tags="chrome")
-        rrect(c, 1, H - 2 * R, W - 1, H - 1, R, fill="#141616", outline="", tags="chrome")
+        c.create_rectangle(1, H - FOOT, W - 1, H - R, fill="#141616", outline="", tags=("chrome", "drag"))
+        rrect(c, 1, H - 2 * R, W - 1, H - 1, R, fill="#141616", outline="", tags=("chrome", "drag"))
         c.create_text(W / 2, H - FOOT / 2 - 1, text="RP Auto [local] para Windows", fill="#4d5050",
-                      font=(FONTE, 8), tags="chrome")
+                      font=(FONTE, 8), tags=("chrome", "drag"))
         # linhas de divisão
-        c.create_line(1, TOP, W - 1, TOP, fill=DV, tags="chrome")
-        c.create_line(SIDE, TOP, SIDE, H - FOOT, fill=DV, tags="chrome")
+        c.create_line(1, TOP, W - 1, TOP, fill=DV, tags=("chrome", "drag"))
+        c.create_line(SIDE, TOP, SIDE, H - FOOT, fill=DV, tags=("chrome", "drag"))
         # logo: texto escuro com brilho roxo + lâminas
         txt = "\u2009".join("RP AUTO")
         for raio, cor in ((3, "#2a0e45"), (2, "#4a1580"), (1, "#7a22c8")):
@@ -363,8 +367,8 @@ class App(tk.Tk):
         c.create_text(22, 31, text=txt, anchor="w", fill="#1c0b2c", font=(FONTE, 15, "bold"), tags=("chrome", "drag"))
         c.create_image(70, 8, image=self.ic.marca(100, 39), anchor="nw", tags=("chrome", "drag"))
         # topo: título da página, estado e fechar
-        self.titulo = c.create_text(SIDE + 24, TOP / 2, text="", anchor="w", fill="#6a6e6e", font=(FONTE, 11))
-        self.chip = c.create_text(W - 56, TOP / 2, text="Parado", anchor="e", fill="#4d5050", font=(FONTE, 9))
+        self.titulo = c.create_text(SIDE + 24, TOP / 2, text="", anchor="w", fill="#6a6e6e", font=(FONTE, 11), tags="drag")
+        self.chip = c.create_text(W - 56, TOP / 2, text="Parado", anchor="e", fill="#4d5050", font=(FONTE, 9), tags="drag")
         if self.ic.disponivel:
             c.create_image(W - 28, TOP / 2, image=self.ic.icone("fechar", MUTED, 18), tags=("chrome", "close"))
         else:
@@ -499,6 +503,7 @@ class App(tk.Tk):
         self.v_mod = s.valor("Módulos ligados", "0 de 3")
         self.v_inf = s.valor("Inferência", "-")
         self.v_det = s.valor("Detecção", "-")
+        s.valor("Esconder / mostrar painel", "M")
         self._grade(s, 0, 0)
         lg = Cartao(p, "Log", ic("status"))
         self.status = tk.Text(lg.corpo, height=12, width=10, wrap="word", bg="#0b0c0c", fg="#b9bcbc",
@@ -662,6 +667,11 @@ class App(tk.Tk):
             if f7 and not self._f7_antes:
                 self.calibrar_proprio()
             self._f7_antes = f7
+            ms = u.GetAsyncKeyState(VK_PAINEL)
+            m_baixo, m_toque = bool(ms & 0x8000), bool(ms & 0x0001)   # toque rápido entre dois ticks também vale
+            if (m_baixo and not self._m_antes) or (m_toque and not m_baixo):
+                self.alternar_painel()
+            self._m_antes = m_baixo
             y = bool(u.GetAsyncKeyState(VK_Y) & 0x8000)
             if y and not self._y_antes:
                 self.alternar_stream()
@@ -741,10 +751,22 @@ class App(tk.Tk):
         self.destroy()
 
     def start(self, e):
-        self._dx, self._dy = e.x, e.y
+        self._dx, self._dy = e.x_root - self.winfo_x(), e.y_root - self.winfo_y()
 
     def move(self, e):
-        self.geometry(f"+{self.winfo_x()+e.x-self._dx}+{self.winfo_y()+e.y-self._dy}")
+        self.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def alternar_painel(self):
+        """M: esconde/mostra o painel. Os módulos (puxe, players, IA) continuam rodando escondidos."""
+        Menu.fechar_todos()
+        if self.painel_visivel:
+            self.painel_visivel = False
+            self.withdraw()
+        else:
+            self.painel_visivel = True
+            self.deiconify()
+            self.attributes("-topmost", True)
+            self.lift()
 
 
 if __name__ == "__main__":

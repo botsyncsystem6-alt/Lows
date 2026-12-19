@@ -225,7 +225,7 @@ class Cartao(tk.Canvas):
     def _ajusta(self, e):
         w, h = e.width, e.height
         self.delete("fundo")
-        rrect(self, 1, 1, w - 1, h - 1, 10, fill=CD, outline=self._borda, width=1, tags="fundo")
+        rrect(self, 1, 1, w - 1, h - 1, 10, fill=CD, outline=self._borda, width=1, tags=("fundo", "borda"))
         self.create_line(8, self.TOPO - 1, w - 8, self.TOPO - 1, fill="#1c1d1d", tags="fundo")
         self.tag_lower("fundo")
         self.itemconfigure(self._jan, width=w - 6)
@@ -239,7 +239,7 @@ class Cartao(tk.Canvas):
     def definir(self, ativo):
         self.ativo = ativo
         self._borda = "#4a2a7a" if (ativo and self.chave) else LN
-        self.itemconfigure("fundo", outline=self._borda)
+        self.itemconfigure("borda", outline=self._borda)   # só o polígono tem "outline" (a linha do cabeçalho não)
         if self.chave:
             self.chave.set(ativo)
         for lb in self._txts:
