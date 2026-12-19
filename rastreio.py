@@ -23,14 +23,14 @@ import numpy as np
 KP_CONF_MIN = 0.25        # ponto do corpo usado (longe o modelo tem menos certeza de cada ponto)
 
 # --- ajustes do filtro (unidades: fração da tela) ---
-RUIDO_CAIXA = 0.006        # desvio da medida da caixa
-RUIDO_PONTO = 0.008        # desvio da medida de um ponto do corpo (com confiança 1.0)
-ACELERACAO = 3.0           # quanto o alvo pode mudar de velocidade (tela/s²): maior = mais ágil, menor = mais liso
+RUIDO_CAIXA = 0.004        # desvio da medida da caixa
+RUIDO_PONTO = 0.005        # desvio da medida de um ponto do corpo (com confiança 1.0)
+ACELERACAO = 6.0           # quanto o alvo pode mudar de velocidade (tela/s²): maior = mais ágil, menor = mais liso
 VEL_INICIAL = 1.0          # incerteza inicial da velocidade
 TAU_VELOCIDADE = 0.6       # s: a velocidade estimada some com essa constante quando não há detecção
 IOU_MIN = 0.15
 PERSISTENCIA = 0.45        # s mantendo a trilha sem detecção (player longe falha mais: não pisca)
-MAX_EXTRAPOLAR = 0.12      # s máximos de previsão pro desenho
+MAX_EXTRAPOLAR = 0.15      # s máximos de previsão pro desenho
 DIST_FATOR = 0.8           # sem IoU (caixa pequena andando): vale se o centro andou menos que isso x altura
 ASPECTO = 1.78             # largura/altura da tela, pra distância em frações ficar em escala real
 SEM_MEDIDA = 1e9           # "ruído infinito": coordenada ignorada na correção
@@ -119,7 +119,10 @@ class RastreadorKalman:
         self.trilhas = []
         self._lock = threading.Lock()
 
-    def atualizar(self, deteccoes, t=None):
+    def atualizar(self, deteccoes, t=None, contar=True):
+        """t = instante em que o QUADRO foi capturado (não o fim da inferência): o filtro corrige a posição
+        naquele instante e o desenho já sai projetado pro agora, compensando o tempo da IA.
+        contar=False: reaproveita a mesma imagem (2ª etapa dos recortes), não conta como nova confirmação."""
         t = time.monotonic() if t is None else t
         with self._lock:
             for tr in self.trilhas:                 # 1) prever todas até agora
@@ -156,7 +159,7 @@ class RastreadorKalman:
                 if conf is not None:
                     tr.conf_pontos = conf
                 tr.f.corrigir(z, r)
-                tr.conf, tr.t_visto, tr.hits = d[4], t, tr.hits + 1
+                tr.conf, tr.t_visto, tr.hits = d[4], t, tr.hits + (1 if contar else 0)
             for i in livres:                        # 3) detecção sem trilha = trilha nova
                 self.trilhas.append(_Trilha(deteccoes[i], t))
             self.trilhas = [tr for tr in self.trilhas if t - tr.t_visto <= PERSISTENCIA]

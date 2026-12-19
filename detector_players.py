@@ -182,6 +182,7 @@ class DetectorPlayers(DetectorPose):
         self.agenda = Agenda()
         self.ms_inf = 12.0            # tempo médio de 1 passada do modelo (medido)
         self._minusculos = []
+        self._ciclo = 0
         self.recortes_n = 0
         self._cache_grade = None
         self.caminho_fp16 = caminho_fp16
@@ -239,29 +240,35 @@ class DetectorPlayers(DetectorPose):
         self.ms_inf = 0.8 * self.ms_inf + 0.2 * ms
         return r
 
-    def detectar(self, bgra, regiao=None, tela=None):
-        """NEW PLAYERS ligado: modo automático. Sempre olha a tela inteira; com o tempo que sobra do
-        ciclo (orcamento_ms) olha recortes em tamanho real (varredura + áreas quentes) e amplia 2x
-        em volta de player minúsculo. O nº de passes se ajusta sozinho ao tempo medido da GPU."""
-        if regiao is not None or not self.new_players:
-            return super().detectar(bgra, regiao, tela)
+    def etapas(self, bgra):
+        """Gerador em DUAS etapas, pra o desenho não esperar os recortes:
+          1ª) só a tela inteira (1 passada do modelo): sai na hora;
+          2ª) o que os recortes/zoom acharam a mais (player longe), com o tempo que sobrar do ciclo.
+        Cada etapa devolve uma lista de detecções já sem o seu personagem. A 2ª só traz o que é novo
+        (ou uma versão melhor de algo da 1ª)."""
         h, w = bgra.shape[:2]
         t = time.monotonic()
         t0 = time.perf_counter()
         gasto = lambda: (time.perf_counter() - t0) * 1000.0
-        dets = self._inferir_medindo(bgra, False)                 # tela inteira (visão geral)
+        base = [d for d in self._inferir_medindo(bgra, False) if plausivel(d, True)]
+        yield filtrar_proprio(list(base))                         # ---- etapa 1: visão geral, imediata
+        if not self.new_players:
+            self._minusculos = [((d[0] + d[2]) / 2, (d[1] + d[3]) / 2) for d in base if d[3] - d[1] < ZOOM_ALTURA]
+            return
         recortes = self._recortes(w, h, LADO_AUTO, SOBRE_AUTO)
         self.recortes_n = len(recortes)
         livre = max(0.0, self.orcamento_ms - gasto())
-        n = max(1, min(MAX_PASSES, int(livre / max(self.ms_inf, 1.0))))
+        n = min(MAX_PASSES, int(livre / max(self.ms_inf, 1.0)))
+        if n < 1:                          # ciclo curto (taxa alta): um recorte a cada 2 ciclos, sem frear a tela inteira
+            self._ciclo += 1
+            n = 1 if self._ciclo % 2 == 0 else 0
         achados = []
         for i in self.agenda.proximos(len(recortes), n, t):
             x, y, cw, ch = recortes[i]
             for d in self._inferir_medindo(bgra[y:y + ch, x:x + cw], True):
                 achados.append(para_tela(d, (x, y, cw, ch), (w, h)))
-        # zoom 2x em volta de quem estava minúsculo no ciclo anterior (se ainda sobrar tempo)
-        for cx, cy in self._minusculos[:MAX_ZOOM]:
-            if gasto() + self.ms_inf > self.orcamento_ms:
+        for cx, cy in self._minusculos[:MAX_ZOOM]:                # zoom 2x em volta de quem estava minúsculo
+            if n < 1 or gasto() + self.ms_inf > self.orcamento_ms:
                 break
             x = int(max(0, min(w - ZOOM_PX, cx * w - ZOOM_PX / 2)))
             y = int(max(0, min(h - ZOOM_PX, cy * h - ZOOM_PX / 2)))
@@ -269,10 +276,21 @@ class DetectorPlayers(DetectorPose):
             for d in self._inferir_medindo(bgra[y:y + ch, x:x + cw], True):
                 achados.append(para_tela(d, (x, y, cw, ch), (w, h)))
         achados = [d for d in achados if plausivel(d, True)]
-        self.agenda.esquentar(recortes, achados, w, h, t)         # só o que SÓ o recorte enxerga esquenta
-        dets = filtrar_proprio(fundir([d for d in dets if plausivel(d, True)] + achados))
-        self._minusculos = [((d[0] + d[2]) / 2, (d[1] + d[3]) / 2) for d in dets if d[3] - d[1] < ZOOM_ALTURA]
-        return dets
+        self.agenda.esquentar(recortes, achados, w, h, t)
+        fundidos = fundir(base + achados)
+        novos = [d for d in fundidos if any(d is a for a in achados)]
+        self._minusculos = [((d[0] + d[2]) / 2, (d[1] + d[3]) / 2) for d in fundidos if d[3] - d[1] < ZOOM_ALTURA]
+        if novos:
+            yield filtrar_proprio(novos)                          # ---- etapa 2: só o que os recortes acrescentaram
+
+    def detectar(self, bgra, regiao=None, tela=None):
+        """Versão de uma resposta só (usada pelo PUXE e por quem não precisa das etapas)."""
+        if regiao is not None or not self.new_players:
+            return super().detectar(bgra, regiao, tela)
+        saida = []
+        for parte in self.etapas(bgra):
+            saida += parte
+        return saida
 
     @staticmethod
     def _validar_fp16(ort, sess16, nome_entrada, caminho_fp32, tam):

@@ -34,10 +34,10 @@ KP_MIN = 0.25
 OSSOS = [(5, 7), (7, 9), (6, 8), (8, 10), (5, 6), (5, 11), (6, 12), (11, 12),
          (11, 13), (13, 15), (12, 14), (14, 16), (0, 1), (0, 2), (1, 3), (2, 4)]
 
-LIMITE_FPS_OFF = 144
+LIMITE_FPS_OFF = 240
 FINALIZAR_QUADRO = True
 ESPESSURA = 3.0
-HZ_ALIMENTACAO = 120            # quantas vezes por segundo o pai manda a posição nova ao desenho
+HZ_ALIMENTACAO = 240            # quantas vezes por segundo o pai manda a posição (já projetada pro agora) ao desenho
 
 # (nome, swap_interval, texto)
 MODOS_VSYNC = [("VSYNC", 1, "V-Sync ligado (1x do monitor)"),
@@ -114,6 +114,7 @@ def executar(buf, status, texto, fluxo=None):
         texto.value = t.encode("utf-8", "ignore")[:290]
     try:
         ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.winmm.timeBeginPeriod(1)             # sleep de 1 ms (sem isso o Windows arredonda pra ~15 ms)
     except Exception:  # noqa: BLE001
         pass
     dados = np.frombuffer(buf, dtype=np.float64)
@@ -339,6 +340,14 @@ class OverlayPlayers:
     def _alimentar(self):
         dados = np.frombuffer(self._buf, dtype=np.float64)
         passo = 1.0 / HZ_ALIMENTACAO
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            k = ctypes.windll.kernel32
+            k.GetCurrentThread.restype = ctypes.c_void_p
+            k.SetThreadPriority.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            k.SetThreadPriority(k.GetCurrentThread(), 1)   # ABOVE_NORMAL
+        except Exception:  # noqa: BLE001
+            pass
         while not self._parar.is_set():
             t0 = time.perf_counter()
             try:

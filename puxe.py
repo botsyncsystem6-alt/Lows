@@ -94,7 +94,8 @@ def pode_mover():
 class Puxe:
     """Estado compartilhado (UI, thread de detecção e overlay da GPU)."""
 
-    def __init__(self, mover=mover_relativo, liberado=pode_mover, agora=time.monotonic):
+    def __init__(self, mover=mover_relativo, liberado=pode_mover, agora=time.monotonic, zonas=None):
+        self.zonas = zonas        # zonas.Zonas: boxes onde NÃO puxa (pincel)
         self.ativo = False
         self.raio = float(RAIO_INICIAL)
         self.forca = float(FORCA_INICIAL)
@@ -154,6 +155,8 @@ class Puxe:
             self.alvo = None
             self.tem_alvo = False
             return
+        if self.zonas is not None:                    # o que estiver dentro de uma zona nunca vira alvo
+            deteccoes = self.zonas.filtrar(deteccoes)
         alvo = self._escolher(deteccoes, w, h)
         t = self._agora()
         if alvo is None:

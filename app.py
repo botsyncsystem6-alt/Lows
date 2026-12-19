@@ -25,6 +25,7 @@ import overlay_players
 import puxe
 import rastreio
 import streammode
+import zonas
 from tema import (BG, CD, DV, LN, ROXO, TXT_OFF, DICA, FONTE, Cartao, Menu, rrect)
 
 try:  # coordenadas reais da tela (overlay alinhado com a captura)
@@ -45,9 +46,11 @@ VK_F8 = 0x77
 VK_F9, VK_PGUP, VK_PGDN = 0x78, 0x21, 0x22
 VK_Y = 0x59    # Y liga/desliga o STREAM MODE (some da live/gravação)
 VK_PAINEL = 0x4D   # M esconde/mostra o painel (os módulos continuam rodando). Outra tecla: troque aqui (código VK)
+VK_F6 = 0x75   # F6: liga/desliga o modo EDITAR das zonas (mover/redimensionar as boxes)
 VK_F7 = 0x76   # F7: marca o seu personagem (calibração do filtro "não me ver")   # F9 liga/desliga o puxe · PgUp/PgDn aumenta/diminui o círculo
 PASSO_TECLA_RAIO = 6
-DET_HZ_PADRAO = 30   # detecções por segundo do VER PLAYERS (menos = placa de vídeo mais folgada)
+DET_HZ_PADRAO = 144  # teto de detecções por segundo do VER PLAYERS (ele já só roda quando a tela muda; menos = placa mais folgada)
+DET_HZ_MAX = 240     # no máximo do controle não há teto nenhum
 CONTAGEM = 3  # segundos pra você clicar no jogo antes de começar
 
 
@@ -125,18 +128,27 @@ class Automacao:
 
 class ServicoJogadores:
     """Função separada: captura a tela (GPU) e detecta jogadores o mais rápido que der.
-    O desenho é feito pela interface a ~60 quadros/s com suavização e previsão de
-    movimento (Rastreador), então não pisca nem "corta" entre uma detecção e outra."""
 
-    def __init__(self, ao_detectar=None):
+    Latência mínima:
+      - só processa quadro NOVO da tela (não refaz o mesmo quadro) e responde assim que ele chega;
+      - a tela inteira sai primeiro (etapa 1) e os recortes de player longe completam depois (etapa 2),
+        então o desenho não espera os recortes;
+      - o rastreador recebe o instante em que o quadro foi CAPTURADO: a posição já sai compensada
+        pelo tempo que a IA levou;
+      - zonas (pincel) tiram do desenho e do puxe tudo que estiver dentro delas.
+    """
+
+    def __init__(self, ao_detectar=None, zonas_=None):
         self._parar = threading.Event()
         self.hz = DET_HZ_PADRAO
         self.ao_detectar = ao_detectar   # chamado a cada detecção nova: (deteccoes, largura_px, altura_px)
+        self.zonas = zonas_
         self.new_players = True   # modo automático de alcance (liga/desliga ao vivo pela interface)
         self.rastreador = rastreio.RastreadorKalman()   # Kalman: firme e sem atraso entre detecções
         self.modo = "carregando..."
         self.erro = None          # motivo de não estar funcionando (mostrado na tela)
         self.fps = 0.0
+        self.lat_ms = 0.0         # do quadro capturado até a 1ª posição ir pro desenho
 
     def iniciar(self):
         self._parar.clear()
@@ -146,7 +158,8 @@ class ServicoJogadores:
         self._parar.set()
 
     def pessoas(self):
-        return self.rastreador.instantaneo()
+        p = self.rastreador.instantaneo()
+        return self.zonas.filtrar_pessoas(p) if self.zonas is not None else p
 
     def _loop(self):
         try:
@@ -156,35 +169,55 @@ class ServicoJogadores:
             self.modo = "SEM MODELO"
             return
         self.modo = det.modo
-        while not self._parar.is_set():
-            inicio = time.monotonic()
-            try:
-                frame = captura.capturar()
-                det.new_players = self.new_players
-                det.orcamento_ms = max(8.0, 1000.0 / max(1.0, self.hz) * 0.85)
-                dets = det.detectar(frame)
-                self.rastreador.atualizar(dets)
-                self.erro = None
-                if self.ao_detectar:
-                    try:
-                        self.ao_detectar(dets, frame.shape[1], frame.shape[0])
-                    except Exception as e:  # noqa: BLE001
-                        self.erro = f"falha no puxe: {e}"
-                
-            except Exception as e:  # noqa: BLE001
-                self.erro = f"falha na detecção: {e}"
-                self.rastreador.atualizar([])
-                time.sleep(0.2)
-            gasto = time.monotonic() - inicio
-            self.fps = 0.8 * self.fps + 0.2 * (1.0 / max(gasto, 1e-3))
-            time.sleep(max(0.0, 1.0 / max(1.0, self.hz) - gasto))
-        self.rastreador.atualizar([])
+        puxe._timer_fino(True)       # relógio de 1 ms: o sleep não arredonda pra 15 ms
+        serial, ultima_det = -1, 0.0
+        try:
+            while not self._parar.is_set():
+                inicio = time.monotonic()
+                try:
+                    frame, serial = captura.capturar_novo(serial)
+                    if frame is None:                      # tela igual: nada novo pra detectar
+                        if inicio - ultima_det < 0.25:
+                            time.sleep(0.0005)
+                            continue
+                        frame = captura.capturar()         # tela parada há um tempo (pausa/menu): confirma de vez em quando
+                    ultima_det = t_cap = time.monotonic()
+                    det.new_players = self.new_players
+                    det.orcamento_ms = max(8.0, 1000.0 / max(1.0, self.hz) * 0.85)
+                    primeira = True
+                    for dets in det.etapas(frame):
+                        if self.zonas is not None:
+                            dets = self.zonas.filtrar(dets)
+                        self.rastreador.atualizar(dets, t_cap, contar=primeira)
+                        if primeira:
+                            ms = (time.monotonic() - t_cap) * 1000.0
+                            self.lat_ms = ms if self.lat_ms == 0.0 else 0.8 * self.lat_ms + 0.2 * ms
+                        primeira = False
+                        self.erro = None
+                        if self.ao_detectar:
+                            try:
+                                self.ao_detectar(dets, frame.shape[1], frame.shape[0])
+                            except Exception as e:  # noqa: BLE001
+                                self.erro = f"falha no puxe: {e}"
+                except Exception as e:  # noqa: BLE001
+                    self.erro = f"falha na detecção: {e}"
+                    self.rastreador.atualizar([])
+                    time.sleep(0.2)
+                gasto = time.monotonic() - inicio
+                self.fps = 0.8 * self.fps + 0.2 * (1.0 / max(gasto, 1e-3))
+                if self.hz < DET_HZ_MAX:                   # no máximo: sem teto, só o ritmo da tela
+                    resto = 1.0 / max(1.0, self.hz) - gasto
+                    if resto > 0:
+                        time.sleep(resto)
+        finally:
+            puxe._timer_fino(False)
+            self.rastreador.atualizar([])
 
 
 class App(tk.Tk):
     GRUPOS = [("Informação", [("Stream mode", "olho")]),
               ("Módulos", [("IA Prisão", "chip"), ("Puxe", "alvo")]),
-              ("Visuais", [("Players", "players")]),
+              ("Visuais", [("Players", "players"), ("Zonas", "caixa")]),
               ("Sistema", [("Status", "status")])]
     ESTILOS = ["esqueleto", "caixa"]
     SINCRONIAS = ["1x do monitor", "1/2 do monitor", "Adaptativo", "Livre"]   # mesma ordem de overlay_players.MODOS_VSYNC
@@ -205,7 +238,9 @@ class App(tk.Tk):
         self.auto = None
         self.jog = None
         self.jog_ativo = False
-        self.puxe = puxe.Puxe()
+        self.zonas = zonas.Zonas()
+        self.editor_zonas = zonas.EditorZonas(self, self.zonas)   # as boxes (pincel) na tela
+        self.puxe = puxe.Puxe(zonas=self.zonas)
         self.puxe_ativo = False
         self.det_hz = DET_HZ_PADRAO
         self.puxe_hz = puxe.PUXE_HZ_PADRAO
@@ -213,9 +248,10 @@ class App(tk.Tk):
         self.svc_puxe = None
         self.estilo = "esqueleto"   # ou "caixa"
         self.ov_players = None       # overlay OpenGL dos players (processo separado)
-        self.vsync_i = 0             # índice em overlay_players.MODOS_VSYNC
+        self.vsync_i = 3             # índice em overlay_players.MODOS_VSYNC (3 = Livre: desenha na hora, sem esperar o monitor)
         self.new_players = True      # NEW PLAYERS: detecção automática de player longe
         self._f7_antes = False
+        self._f6_antes = False
         self._status = "Parado."
         self._f8_antes = False
         self._f9_antes = False
@@ -482,9 +518,10 @@ class App(tk.Tk):
         self.sw_j = self.fn_j.chave
         self.chk_new = self.fn_j.marcar("New players", self.alternar_new)
         self.lbl_alcance = self.fn_j.dica()
-        self.esc_hz = self.fn_j.deslizar("Detecções", 10, 60, 5, self.det_hz, self._mudar_hz, lambda v: f"{v:.0f}/s")
+        self.esc_hz = self.fn_j.deslizar("Detecções", 10, DET_HZ_MAX, 10, self.det_hz, self._mudar_hz,
+                                         lambda v: "sem teto" if v >= DET_HZ_MAX else f"{v:.0f}/s")
         self.fn_j.menu("Estilo", ["Esqueleto", "Caixa"], 0, self._set_estilo)
-        self.fn_j.menu("Sincronia", self.SINCRONIAS, 0, self._set_vsync)
+        self.fn_j.menu("Sincronia", self.SINCRONIAS, self.vsync_i, self._set_vsync)
         self.lbl_estado_j = self.fn_j.estado()
         self._grade(self.fn_j, 0, 0, span=2)
         m = Cartao(p, "Meu personagem", ic("calibrar"))
@@ -495,6 +532,29 @@ class App(tk.Tk):
         self._grade(m, 0, 1)
         self._atualiza_new()
         self._atualiza_calib()
+
+        # --- 2b · Zonas (pincel) ---
+        p = self._pagina(f)
+        self.fn_z = Cartao(p, "Zonas sem puxe", ic("caixa"), self.alternar_zonas, ativo=self.zonas.ativo)
+        self.sw_z = self.fn_z.chave
+        self.fn_z.valor("Atalho (editar)", "F6")
+        self.fn_z.botao("Nova box", "Adicionar", self.zona_nova)
+        self.fn_z.botao("Última box", "Remover", self.zona_remover)
+        self.fn_z.botao("Todas as boxes", "Limpar", self.zona_limpar)
+        self.chk_edit = self.fn_z.marcar("Mover / redimensionar", self.alternar_edicao_zonas)
+        self.chk_mostrar = self.fn_z.marcar("Mostrar contorno", self.alternar_mostrar_zonas)
+        self.chk_mostrar.set(self.zonas.mostrar)
+        self.lbl_estado_z = self.fn_z.estado()
+        self._grade(self.fn_z, 0, 0)
+        como = Cartao(p, "Como usar", ic("olho"))
+        como.dica("Clique em Adicionar: aparece uma box roxa. Arraste pra cima do seu boneco (ou de onde "
+                  "estiver puxando errado). O canto de baixo-direita e a rodinha do mouse mudam o tamanho; "
+                  "botão direito apaga.")
+        como.dica("Tudo que estiver dentro de uma box não puxa e não aparece esqueleto/caixa. "
+                  "Desmarque 'Mover / redimensionar' (ou F6) pra travar: a box vira só um contorno e o clique passa.")
+        self._grade(como, 0, 1)
+        self.editor_zonas.ao_mudar = self._atualiza_zonas
+        self._atualiza_zonas()
 
         # --- 3 · Status ---
         p = self._pagina(f)
@@ -522,6 +582,42 @@ class App(tk.Tk):
         self.v_mod.configure(text=f"{n} de 3")
         self.v_inf.configure(text=self.jog.modo if self.jog else "-")
         self.v_det.configure(text=f"{self.jog.fps:.0f}/s" if self.jog else "-")
+
+    # ---------- zonas (pincel) ----------
+    def _atualiza_zonas(self):
+        ed, z = self.editor_zonas, self.zonas
+        n = len(z.lista())
+        self.chk_edit.set(ed.editando)
+        self.chk_mostrar.set(z.mostrar)
+        self.fn_z.definir(z.ativo)
+        if not z.ativo:
+            txt = "Desativada · as boxes não filtram nada"
+        elif ed.editando:
+            txt = f"Editando · {n} box(es) · arraste pra mover, canto = tamanho, botão direito = apagar"
+        else:
+            txt = f"Ativada · {n} box(es) · puxe e esqueleto ignoram o que estiver dentro" if n else \
+                "Ativada · nenhuma box ainda (clique em Adicionar)"
+        self.lbl_estado_z.configure(text=txt, fg=PURPLE if z.ativo else TXT_OFF)
+
+    def alternar_zonas(self):
+        self.editor_zonas.definir_ativo(not self.zonas.ativo)
+        self._atualiza_zonas()
+
+    def zona_nova(self):
+        self.editor_zonas.adicionar()
+
+    def zona_remover(self):
+        self.editor_zonas.remover_ultima()
+
+    def zona_limpar(self):
+        self.editor_zonas.limpar()
+
+    def alternar_edicao_zonas(self):
+        self.editor_zonas.definir_edicao(not self.editor_zonas.editando)
+
+    def alternar_mostrar_zonas(self):
+        self.editor_zonas.definir_mostrar(not self.zonas.mostrar)
+        self._atualiza_zonas()
 
     def _mudar_phz(self, v):
         self.puxe_hz = float(v)
@@ -584,6 +680,7 @@ class App(tk.Tk):
             return
         if self.ov_players:
             self.ov_players.definir_stream(on)
+        self.editor_zonas.definir_stream(on)
         self._pintar(self.fn_s, self.lbl_estado_s, self.sw_s, on,
                      "Ativado · app e overlays escondidos da live e da gravação" if on else None)
 
@@ -598,7 +695,7 @@ class App(tk.Tk):
     def _atualiza_servico(self):
         """A detecção de tela inteira roda só com VER PLAYERS ligado (o puxe tem loop próprio)."""
         if self.jog_ativo and self.jog is None:
-            self.jog = ServicoJogadores()
+            self.jog = ServicoJogadores(zonas_=self.zonas)
             self.jog.hz = self.det_hz
             self.jog.new_players = self.new_players
             self.jog.iniciar()
@@ -663,6 +760,10 @@ class App(tk.Tk):
             if f9 and not self._f9_antes:
                 self.alternar_puxe()
             self._f9_antes = f9
+            f6 = bool(u.GetAsyncKeyState(VK_F6) & 0x8000)
+            if f6 and not self._f6_antes:
+                self.alternar_edicao_zonas()
+            self._f6_antes = f6
             f7 = bool(u.GetAsyncKeyState(VK_F7) & 0x8000)
             if f7 and not self._f7_antes:
                 self.calibrar_proprio()
@@ -716,7 +817,7 @@ class App(tk.Tk):
                 self.lbl_estado_j.configure(
                     text=f"Ativada · {len(self.jog.pessoas())} jogador(es) · {self.jog.fps:.0f} det/s · "
                          f"new players {'ON' if self.new_players else 'OFF'}\n"
-                         f"{self.jog.modo} · {desenho}"[:200],
+                         f"{self.jog.modo} · {desenho} · atraso {self.jog.lat_ms:.0f} ms"[:200],
                     justify="left", fg=PURPLE)
         self._atualiza_calib()
         self._atualiza_painel()
@@ -736,6 +837,7 @@ class App(tk.Tk):
             self.set_status("Parado.")
 
     def fechar(self):
+        self.editor_zonas.fechar()
         self.puxe.desligar()
         if self.svc_puxe:
             self.svc_puxe.parar()

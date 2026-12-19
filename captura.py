@@ -109,5 +109,15 @@ def capturar_regiao(regiao, serial_visto):
         return np.ascontiguousarray(f[t:b, l:r]), _inst.serial
 
 
+def capturar_novo(serial_visto):
+    """Quadro INTEIRO mais novo, sem cópia extra. (None, serial) se a tela não mudou desde `serial_visto`:
+    o detector não perde tempo refazendo o mesmo quadro e responde assim que a tela muda."""
+    with _lock:
+        f = _pegar()
+        if _inst.serial == serial_visto:
+            return None, serial_visto
+        return f, _inst.serial
+
+
 def nome():
     return _inst.nome if _inst else "-"
